@@ -2,6 +2,10 @@
 
 A desktop-focused YouTube downloader app with a React UI and local Node proxy.
 
+## Try It
+
+- Live app: [https://meyoutubedownloader.cnerd.ai/](https://meyoutubedownloader.cnerd.ai/)
+
 ## What it does
 
 - Fetches YouTube video metadata quickly from a pasted URL.
