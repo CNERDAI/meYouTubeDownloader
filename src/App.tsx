@@ -1,0 +1,116 @@
+import { useState, useCallback, useEffect } from 'react';
+import { TopBar } from './components/layout/TopBar';
+import { UrlInput } from './features/search/UrlInput';
+import { VideoPreview } from './features/search/VideoPreview';
+import { DownloadQueue } from './features/download/DownloadQueue';
+import { EmptyState } from './features/download/EmptyState';
+import { LibraryView } from './features/library/LibraryView';
+import { enqueueDownload } from './services/download-manager';
+import { useDownloadStore } from './state/download-store';
+import type { Tab, VideoInfo, DownloadFormat, DownloadQuality } from './types';
+import { readVersionFromIndexHtml } from './constants';
+import { fetchRuntimeAppVersion } from './services/youtube-service';
+
+function applyVersionToDocument(version: string) {
+  document.title = `meYouTubeDownloader v${version}`;
+  let verMeta = document.querySelector('meta[name="application-version"]');
+  if (!verMeta) {
+    verMeta = document.createElement('meta');
+    verMeta.setAttribute('name', 'application-version');
+    document.head.appendChild(verMeta);
+  }
+  verMeta.setAttribute('content', version);
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<Tab>('download');
+  const [previewVideo, setPreviewVideo] = useState<VideoInfo | null>(null);
+  const [displayVersion, setDisplayVersion] = useState(() => readVersionFromIndexHtml());
+
+  const downloads = useDownloadStore((s) => s.downloads);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchRuntimeAppVersion().then((v) => {
+      if (cancelled || !v) return;
+      setDisplayVersion(v);
+      applyVersionToDocument(v);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleVideoFound = useCallback((info: VideoInfo) => {
+    setPreviewVideo(info);
+  }, []);
+
+  const handleDownload = useCallback(
+    async (
+      format: DownloadFormat,
+      quality: DownloadQuality,
+      mergeQuality?: string | null,
+      mergeQualityLabel?: string | null,
+    ) => {
+      if (!previewVideo) return;
+
+      try {
+        const url = `https://www.youtube.com/watch?v=${previewVideo.videoId}`;
+        await enqueueDownload(url, format, quality, mergeQuality, mergeQualityLabel);
+        setPreviewVideo(null);
+      } catch (err) {
+        console.error('Enqueue failed:', err);
+      }
+    },
+    [previewVideo],
+  );
+
+  const handleDismissPreview = useCallback(() => {
+    setPreviewVideo(null);
+  }, []);
+
+  return (
+    <div className="flex flex-col h-full bg-surface-950">
+      <TopBar activeTab={activeTab} onTabChange={setActiveTab} />
+
+      <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+        {activeTab === 'download' && (
+          <>
+            <UrlInput onVideoFound={handleVideoFound} />
+
+            {previewVideo ? (
+              <div className="mt-6">
+                <VideoPreview
+                  key={previewVideo.videoId}
+                  video={previewVideo}
+                  onDownload={handleDownload}
+                  onDismiss={handleDismissPreview}
+                />
+              </div>
+            ) : downloads.length === 0 ? (
+              <EmptyState />
+            ) : null}
+
+            <DownloadQueue />
+          </>
+        )}
+
+        {activeTab === 'library' && <LibraryView />}
+      </main>
+
+      <footer className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 px-4 py-2 bg-surface-900 border-t border-surface-700 text-[10px] shrink-0">
+        <span className="whitespace-nowrap shrink-0 tabular-nums text-slate-400 font-medium">
+          meYouTubeDownloader v{displayVersion || '…'}
+        </span>
+        <span className="text-slate-500 text-center truncate min-w-0 px-1">
+          Developed by CNerd Inc / LandWorks Services LLC by Michael Kintner
+        </span>
+        <span className="whitespace-nowrap shrink-0 tabular-nums text-slate-500">
+          {downloads.filter((d) => d.status === 'downloading' || d.status === 'fetching-info').length > 0
+            ? `${downloads.filter((d) => d.status === 'downloading' || d.status === 'fetching-info').length} active`
+            : 'Ready'}
+        </span>
+      </footer>
+    </div>
+  );
+}

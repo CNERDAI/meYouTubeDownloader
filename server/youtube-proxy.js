@@ -1,0 +1,1099 @@
+import express from 'express';
+import cors from 'cors';
+import { YtDlp, helpers } from 'ytdlp-nodejs';
+import { tmpdir, homedir } from 'os';
+import { join, dirname, delimiter } from 'path';
+import { readFile, unlink, readdir, stat } from 'fs/promises';
+import { existsSync, readFileSync, statSync } from 'fs';
+import { spawn, spawnSync } from 'child_process';
+import { randomUUID } from 'crypto';
+import { fileURLToPath } from 'url';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const DIST_DIR = join(__dirname, '..', 'dist');
+
+/**
+ * Always read from disk (not module-load cache) so /api/health matches the
+ * current package.json after edits, and production can use dist/build-version.json
+ * when package.json is not shipped.
+ */
+function readAppVersionFromDisk() {
+  const pkgPath = join(__dirname, '..', 'package.json');
+  if (existsSync(pkgPath)) {
+    try {
+      const v = JSON.parse(readFileSync(pkgPath, 'utf8')).version;
+      if (typeof v === 'string' && v) return v;
+    } catch {
+      /* fall through */
+    }
+  }
+  const builtPath = join(DIST_DIR, 'build-version.json');
+  if (existsSync(builtPath)) {
+    try {
+      const v = JSON.parse(readFileSync(builtPath, 'utf8')).version;
+      if (typeof v === 'string' && v) return v;
+    } catch {
+      /* fall through */
+    }
+  }
+  return 'unknown';
+}
+const IS_PROD = existsSync(join(DIST_DIR, 'index.html'));
+const PORT = parseInt(process.env.PORT, 10) || (IS_PROD ? 3000 : 3001);
+/** Bind address; use 0.0.0.0 in Docker. Default 127.0.0.1 for host-only prod. */
+const LISTEN_HOST = process.env.LISTEN_HOST?.trim() || '127.0.0.1';
+
+const FFMPEG_BIN = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+const FFPROBE_BIN = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
+const STDERR_CAP = 20000;
+const ERROR_TAIL_CAP = 12000;
+
+/** Max simultaneous yt-dlp downloads on this server (queue the rest). */
+const MAX_CONCURRENT_YTDLP_JOBS = Math.max(1, parseInt(process.env.MAX_CONCURRENT_YTDLP_JOBS || '2', 10));
+
+/** ytdlp-nodejs mergevideo `quality` values (see ytdlp-nodejs format builder). */
+const ALLOWED_MERGE_QUALITIES = new Set([
+  '2160p',
+  '1440p',
+  '1080p',
+  '720p',
+  '480p',
+  '360p',
+  '240p',
+  '144p',
+  'highest',
+  'lowest',
+]);
+
+/** Ordered tiers: smallest height first for ceil-to-tier lookup. */
+const FORMAT_MERGE_TIERS = [
+  { h: 144, key: '144p', label: '144p' },
+  { h: 240, key: '240p', label: '240p' },
+  { h: 360, key: '360p', label: '360p' },
+  { h: 480, key: '480p', label: 'SD (480p)' },
+  { h: 720, key: '720p', label: 'HD (720p)' },
+  { h: 1080, key: '1080p', label: 'Full HD (1080p)' },
+  { h: 1440, key: '1440p', label: '1440p' },
+  { h: 2160, key: '2160p', label: '4K (2160p)' },
+];
+
+/**
+ * Optional override, e.g. `player_client=android,web` (comma-separated).
+ * Default is **unset** so yt-dlp uses its normal clients — forcing only `android,web`
+ * strips most DASH formats and often breaks merge (`bv*+ba`) without a PO token.
+ * @see https://github.com/yt-dlp/yt-dlp/wiki/PO-Token-Guide
+ */
+function getYoutubeExtractorArgs() {
+  const raw = process.env.YTDLP_YOUTUBE_EXTRACTOR_ARGS?.trim();
+  if (!raw) return undefined;
+  const parts = raw.split(/[,;]+/).map((s) => s.trim()).filter(Boolean);
+  return parts.length ? { youtube: parts } : undefined;
+}
+
+/**
+ * yt-dlp `-f` for video+audio: prefer separate streams, else fall back to progressive (`/b`).
+ * Mirrors ytdlp-nodejs mergevideo height caps with a robust fallback (PO-token / limited formats).
+ */
+const MERGE_QUALITY_TO_FORMAT_STRING = {
+  '2160p': 'bv*[height<=2160]+ba/bv*[height<=2160]/b',
+  '1440p': 'bv*[height<=1440]+ba/bv*[height<=1440]/b',
+  '1080p': 'bv*[height<=1080]+ba/bv*[height<=1080]/b',
+  '720p': 'bv*[height<=720]+ba/bv*[height<=720]/b',
+  '480p': 'bv*[height<=480]+ba/bv*[height<=480]/b',
+  '360p': 'bv*[height<=360]+ba/bv*[height<=360]/b',
+  '240p': 'bv*[height<=240]+ba/bv*[height<=240]/b',
+  '144p': 'bv*[height<=133]+ba/bv*[height<=133]/b',
+  highest: 'bv*+ba/b',
+  lowest: 'wv*+wa/wv*+ba/w/b',
+};
+
+/**
+ * ytdlp-nodejs defaults to `--js-runtime node`, which breaks some GUI / service
+ * environments where `node` is not on PATH for yt-dlp's child lookups.
+ * Set `YTDLP_JS_RUNTIME=node` (or `deno`, or an absolute path) to force one.
+ * Set `YTDLP_JS_RUNTIME=off` to omit the flag (default for our download options).
+ */
+function resolveJsRuntimeOption() {
+  const v = process.env.YTDLP_JS_RUNTIME?.trim();
+  if (!v || v.toLowerCase() === 'off' || v === '-') return '';
+  return v;
+}
+
+/** YouTube’s JS challenge needs a runtime; point yt-dlp at this Node (critical under LaunchAgent). */
+function ytdlpJsRuntimesCliArgs() {
+  if (process.env.YTDLP_NO_JS_RUNTIMES === '1' || process.env.YTDLP_NO_JS_RUNTIMES === 'true') {
+    return [];
+  }
+  const custom = process.env.YTDLP_JS_RUNTIMES?.trim();
+  if (custom) return ['--js-runtimes', custom];
+  const nodePath = process.execPath;
+  if (nodePath && existsSync(nodePath)) return ['--js-runtimes', `node:${nodePath}`];
+  return [];
+}
+
+/**
+ * Metadata fetch must always try with a JS runtime. This avoids intermittent
+ * "Unknown yt-dlp error" failures when environment flags accidentally disable it.
+ */
+function ytdlpRequiredJsRuntimesCliArgs() {
+  const custom = process.env.YTDLP_JS_RUNTIMES?.trim();
+  if (custom) return ['--js-runtimes', custom];
+  const nodePath = process.execPath;
+  if (nodePath && existsSync(nodePath)) return ['--js-runtimes', `node:${nodePath}`];
+  return [];
+}
+
+function ytdlpOptionalForceIpv4Args() {
+  if (process.env.YTDLP_FORCE_IPV4 === '1' || process.env.YTDLP_FORCE_IPV4 === 'true') {
+    return ['--force-ipv4'];
+  }
+  return [];
+}
+
+function spawnEnvForYtDlp() {
+  const env = { ...process.env };
+  if (!env.HOME && process.platform !== 'win32') {
+    try {
+      env.HOME = homedir();
+    } catch {
+      /* ignore */
+    }
+  }
+  return env;
+}
+
+/**
+ * Fetch metadata with a **minimal** yt-dlp argv (no ytdlp-nodejs `--print` / progress
+ * hooks). Those extras can return exit 1 while stderr has no `ERROR:` line, which
+ * ytdlp-nodejs surfaces as "Unknown yt-dlp error".
+ *
+ * @param {string} url
+ * @param {{ value: string }} stderrAcc
+ */
+async function fetchYoutubeDumpJson(url, stderrAcc) {
+  const bin = resolveYtdlpBinaryPath();
+  if (!bin) {
+    throw new Error(
+      'yt-dlp binary not found. Install yt-dlp or set YTDLP_BINARY to a working executable (e.g. from `brew install yt-dlp`).',
+    );
+  }
+
+  const args = [
+    '-J',
+    '--no-playlist',
+    ...ytdlpRequiredJsRuntimesCliArgs(),
+    ...ytdlpOptionalForceIpv4Args(),
+  ];
+  const jr = resolveJsRuntimeOption();
+  if (jr) args.push('--js-runtime', jr);
+
+  const extArgs = getYoutubeExtractorArgs();
+  if (extArgs) {
+    for (const [k, parts] of Object.entries(extArgs)) {
+      if (Array.isArray(parts) && parts.length > 0) {
+        args.push('--extractor-args', `${k}:${parts.join(' ')}`);
+      }
+    }
+  }
+  if (verifiedFfmpegDir) {
+    args.push('--ffmpeg-location', verifiedFfmpegDir);
+  }
+  args.push(url);
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, { env: spawnEnvForYtDlp() });
+    let stdout = '';
+    let stdoutTail = '';
+    child.stdout?.on('data', (d) => {
+      const chunk = d.toString();
+      stdout += chunk;
+      stdoutTail = appendCap(stdoutTail + chunk, STDERR_CAP);
+    });
+    child.stderr?.on('data', (d) => {
+      const chunk = d.toString();
+      stderrAcc.value = appendCap(stderrAcc.value + chunk, STDERR_CAP);
+    });
+    child.on('error', (e) => {
+      reject(
+        new Error(
+          `Could not start yt-dlp (${e.code || e.message}). If the project lives on an external volume, move it to your home folder or set YTDLP_BINARY to a local yt-dlp binary.`,
+        ),
+      );
+    });
+    child.on('close', (code) => {
+      if (code !== 0 && code !== null) {
+        const stdoutHint = stripAnsi(stdoutTail).replace(/\s+/gu, ' ').trim();
+        const hint =
+          extractLastYtDlpErrorLine(stderrAcc.value) ||
+          (stdoutHint.length > 0 ? appendCap(stdoutHint, 900) : '') ||
+          stripAnsi(stderrAcc.value).replace(/\s+/gu, ' ').trim().slice(-900) ||
+          '(no stderr captured; try YTDLP_BINARY or run: yt-dlp -J --no-playlist "YOUR_URL")';
+        reject(new Error(`yt-dlp failed (exit ${code}): ${hint}`));
+        return;
+      }
+      const out = stdout.trim();
+      if (!out) {
+        reject(new Error('yt-dlp returned empty JSON (check network and yt-dlp version)'));
+        return;
+      }
+      try {
+        resolve(JSON.parse(out));
+      } catch {
+        const i = out.indexOf('{');
+        const j = out.lastIndexOf('}');
+        if (i !== -1 && j > i) {
+          try {
+            resolve(JSON.parse(out.slice(i, j + 1)));
+            return;
+          } catch {
+            /* fall through */
+          }
+        }
+        reject(
+          new Error(
+            `yt-dlp output was not valid JSON (first 240 chars): ${appendCap(out.replace(/\s+/gu, ' '), 240)}`,
+          ),
+        );
+      }
+    });
+  });
+}
+
+/** yt-dlp writes `.f123` / `.f251` fragment filenames when mux is skipped or incomplete. */
+const YTDLP_FORMAT_FRAGMENT_RE = /\.f[0-9]+/i;
+
+function expectedExtForJobFormat(format) {
+  if (format === 'mp4') return 'mp4';
+  if (format === 'webm') return 'webm';
+  if (format === 'm4a') return 'm4a';
+  return 'mp3';
+}
+
+/**
+ * Prefer the real merged / final file (`prefix.mp4`), not the newest fragment (often tiny `.f251.webm`).
+ * @param {string} prefix e.g. meytdl-abc12ef0
+ * @param {string} preferredExt mp4 | webm | mp3 | m4a
+ * @returns {Promise<{ path: string, name: string } | null>}
+ */
+async function pickNewestJobOutput(prefix, preferredExt) {
+  const dir = tmpdir();
+  let names;
+  try {
+    names = await readdir(dir);
+  } catch {
+    return null;
+  }
+  const candidates = [];
+  for (const f of names) {
+    if (!f.startsWith(prefix)) continue;
+    if (f.endsWith('.part') || f.endsWith('.ytdl') || f.endsWith('.temp')) continue;
+    const p = join(dir, f);
+    try {
+      const st = await stat(p);
+      if (st.isFile()) {
+        candidates.push({ path: p, name: f, mtime: st.mtimeMs, size: st.size });
+      }
+    } catch {
+      /* skip */
+    }
+  }
+  if (candidates.length === 0) return null;
+
+  const exactName = `${prefix}.${preferredExt}`;
+  const exact = candidates.find((c) => c.name === exactName && c.size >= 1000);
+  if (exact) return { path: exact.path, name: exact.name };
+
+  if (preferredExt === 'webm') {
+    const mkv = candidates.find((c) => c.name === `${prefix}.mkv` && c.size >= 1000);
+    if (mkv) return { path: mkv.path, name: mkv.name };
+  }
+
+  const isMergedVideo = preferredExt === 'mp4' || preferredExt === 'webm';
+  if (isMergedVideo) {
+    const frags = candidates.filter((c) => YTDLP_FORMAT_FRAGMENT_RE.test(c.name));
+    if (frags.length >= 1) {
+      return null;
+    }
+  }
+
+  const extOk = candidates.filter((c) => {
+    const ext = (c.name.split('.').pop() || '').toLowerCase();
+    if (ext !== preferredExt) return false;
+    if (YTDLP_FORMAT_FRAGMENT_RE.test(c.name)) return false;
+    return c.size >= 1000;
+  });
+  if (extOk.length > 0) {
+    extOk.sort((a, b) => b.mtime - a.mtime);
+    return { path: extOk[0].path, name: extOk[0].name };
+  }
+
+  candidates.sort((a, b) => b.mtime - a.mtime);
+  const best = candidates[0];
+  return best.size >= 1000 ? { path: best.path, name: best.name } : null;
+}
+
+/** @type {YtDlp | undefined} */
+let ytdlp;
+/** @type {string | undefined} */
+let verifiedFfmpegDir;
+/** @type {{ ok: boolean, dir: string | null, detail: string }} */
+let ffmpegHealth = { ok: false, dir: null, detail: 'not initialized' };
+/** Filled after startup `yt-dlp --version` (for /api/health). */
+let ytdlpVersionLine = '';
+
+/**
+ * Prefer `YTDLP_BINARY` when set.
+ * On macOS/Linux, prefer a system `yt-dlp` (e.g. Homebrew) before the bundled binary —
+ * bundled bins on network volumes or under Gatekeeper often fail while `/opt/homebrew/bin/yt-dlp` works.
+ * Set `YTDLP_PREFER_BUNDLED=1` to skip system paths and use the package binary first.
+ */
+function resolveYtdlpBinaryPath() {
+  const envBin = process.env.YTDLP_BINARY?.trim();
+  if (envBin && existsSync(envBin)) return envBin;
+
+  const preferBundled =
+    process.env.YTDLP_PREFER_BUNDLED === '1' || process.env.YTDLP_PREFER_BUNDLED === 'true';
+
+  if (!preferBundled) {
+    if (process.platform === 'darwin') {
+      for (const p of ['/opt/homebrew/bin/yt-dlp', '/usr/local/bin/yt-dlp']) {
+        if (existsSync(p)) return p;
+      }
+    }
+    if (process.platform === 'linux') {
+      for (const p of ['/usr/bin/yt-dlp', '/usr/local/bin/yt-dlp']) {
+        if (existsSync(p)) return p;
+      }
+    }
+  }
+
+  if (ytdlp?.binaryPath && existsSync(ytdlp.binaryPath)) return ytdlp.binaryPath;
+  const found = helpers.findYtdlpBinary();
+  return found && existsSync(found) ? found : undefined;
+}
+
+/** LaunchAgents and GUI-spawned Node often get PATH without Homebrew; yt-dlp inherits that. */
+function prependCommonBinDirsToPath() {
+  const dirs = ['/opt/homebrew/bin', '/usr/local/bin'];
+  let pathEnv = process.env.PATH ?? '';
+  const seen = new Set(pathEnv.split(delimiter).filter(Boolean));
+  for (const d of dirs) {
+    if (existsSync(d) && !seen.has(d)) {
+      pathEnv = `${d}${delimiter}${pathEnv}`;
+      seen.add(d);
+    }
+  }
+  process.env.PATH = pathEnv;
+}
+
+function whichExecutable(name) {
+  const cmd = process.platform === 'win32' ? 'where' : 'which';
+  try {
+    const r = spawnSync(cmd, [name], { encoding: 'utf8' });
+    if (r.status !== 0 || !r.stdout) return undefined;
+    const line = r.stdout.trim().split(/\r?\n/)[0]?.trim();
+    return line && existsSync(line) ? line : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Path to the ffmpeg binary (file). yt-dlp also needs ffprobe in the same directory. */
+function resolveFfmpegBinary() {
+  const explicit = process.env.FFMPEG_PATH?.trim();
+  if (explicit && existsSync(explicit)) {
+    try {
+      if (statSync(explicit).isFile()) return explicit;
+    } catch {
+      return undefined;
+    }
+  }
+
+  const location = process.env.FFMPEG_LOCATION?.trim();
+  if (location) {
+    const inDir = join(location, 'ffmpeg');
+    if (existsSync(inDir)) return inDir;
+    try {
+      if (existsSync(location) && statSync(location).isFile()) return location;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const candidates = ['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg', '/usr/bin/ffmpeg'];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+
+  return whichExecutable('ffmpeg');
+}
+
+function ffmpegPairOnDisk(dir) {
+  if (!dir || !existsSync(dir)) return false;
+  return existsSync(join(dir, FFMPEG_BIN)) && existsSync(join(dir, FFPROBE_BIN));
+}
+
+function verifyFfmpegPair(dir) {
+  if (!dir || !existsSync(dir)) return false;
+  const ff = join(dir, FFMPEG_BIN);
+  const fp = join(dir, FFPROBE_BIN);
+  if (!existsSync(ff) || !existsSync(fp)) return false;
+  const r1 = spawnSync(ff, ['-hide_banner', '-version'], { encoding: 'utf8' });
+  const r2 = spawnSync(fp, ['-hide_banner', '-version'], { encoding: 'utf8' });
+  return r1.status === 0 && r2.status === 0;
+}
+
+function appendCap(s, max) {
+  if (s.length <= max) return s;
+  return s.slice(-max);
+}
+
+async function ensureFfmpegAndCreateYtDlp() {
+  prependCommonBinDirsToPath();
+
+  const bin = resolveFfmpegBinary();
+  const candidateDir = bin ? dirname(bin) : undefined;
+  let dir;
+  let detail;
+
+  if (candidateDir && verifyFfmpegPair(candidateDir)) {
+    dir = candidateDir;
+    detail = `system (${dir})`;
+  } else if (candidateDir && ffmpegPairOnDisk(candidateDir)) {
+    console.warn(
+      `[yt-proxy] system ffmpeg/ffprobe in ${candidateDir} failed -version check; still using path for yt-dlp`,
+    );
+    dir = candidateDir;
+    detail = `system (${dir}, verify skipped)`;
+  } else {
+    const reason = candidateDir ? `verify failed for ${candidateDir}` : 'no system ffmpeg on known paths';
+    console.log(`[yt-proxy] ${reason}; downloading bundled ffmpeg via ytdlp-nodejs…`);
+    try {
+      await helpers.downloadFFmpeg();
+    } catch (e) {
+      console.error('[yt-proxy] helpers.downloadFFmpeg failed:', e?.message || e);
+    }
+    const bundled = helpers.findFFmpegBinary();
+    const bundledDir = bundled ? dirname(bundled) : undefined;
+    if (bundledDir && verifyFfmpegPair(bundledDir)) {
+      dir = bundledDir;
+      detail = `bundled (${dir})`;
+    } else if (bundledDir && ffmpegPairOnDisk(bundledDir)) {
+      console.warn(
+        `[yt-proxy] bundled ffmpeg in ${bundledDir} failed -version check; still using for yt-dlp (postprocess needs this)`,
+      );
+      dir = bundledDir;
+      detail = `bundled (${dir}, verify skipped)`;
+    } else {
+      dir = undefined;
+      detail = `${reason}; bundled path ${bundledDir || 'none'} also not usable`;
+      console.error(`[yt-proxy] ${detail}`);
+    }
+  }
+
+  verifiedFfmpegDir = dir;
+  ytdlp = dir ? new YtDlp({ ffmpegPath: dir }) : new YtDlp();
+  ffmpegHealth = { ok: !!dir, dir: dir ?? null, detail };
+
+  if (dir) {
+    console.log(`[yt-proxy] FFmpeg OK — ${detail}`);
+  }
+
+  const ytPath = resolveYtdlpBinaryPath();
+  if (ytPath) {
+    const vr = spawnSync(ytPath, ['--version'], { encoding: 'utf8', env: spawnEnvForYtDlp() });
+    if (vr.status !== 0) {
+      console.error(
+        '[yt-proxy] yt-dlp --version failed (exit',
+        vr.status,
+        '). stderr:',
+        (vr.stderr || '').trim() || '(empty)',
+      );
+    } else {
+      ytdlpVersionLine = (vr.stdout || '').trim().split(/\r?\n/)[0] || '';
+      console.log(`[yt-proxy] yt-dlp binary OK — ${ytPath}`);
+      console.log(`[yt-proxy] ${ytdlpVersionLine}`);
+    }
+  } else {
+    console.error('[yt-proxy] No yt-dlp binary found. Set YTDLP_BINARY or reinstall dependencies.');
+  }
+}
+
+const app = express();
+
+app.use(cors({ origin: true }));
+app.use(express.json());
+
+/**
+ * @typedef {object} JobRecord
+ * @property {string} status
+ * @property {number} pct
+ * @property {string | null} error
+ * @property {string | null} filePath
+ * @property {string | null} title
+ * @property {string | null} dispositionName
+ * @property {boolean} progressIndeterminate
+ * @property {string} videoId
+ * @property {string} format
+ * @property {string} audioQuality
+ * @property {string} mergeQuality
+ */
+
+/** @type {Map<string, JobRecord>} */
+const jobs = new Map();
+
+/** FIFO of job ids waiting for a yt-dlp slot. */
+const jobWaitQueue = [];
+let activeYtdlpJobs = 0;
+
+function ceilToMergeTier(height) {
+  if (!Number.isFinite(height) || height < 1) return null;
+  if (height > 2160) return FORMAT_MERGE_TIERS[FORMAT_MERGE_TIERS.length - 1];
+  for (const tier of FORMAT_MERGE_TIERS) {
+    if (height <= tier.h) return tier;
+  }
+  return FORMAT_MERGE_TIERS[FORMAT_MERGE_TIERS.length - 1];
+}
+
+/**
+ * @param {unknown} formats
+ * @returns {{ mergeQuality: string, label: string, height: number }[]}
+ */
+function extractAvailableVideoQualities(formats) {
+  if (!Array.isArray(formats)) {
+    return [{ mergeQuality: 'highest', label: 'Best available', height: 0 }];
+  }
+  const heights = new Set();
+  for (const f of formats) {
+    const vc = f.vcodec;
+    if (!vc || vc === 'none') continue;
+    const fh = Number(f.height);
+    if (Number.isFinite(fh) && fh > 0) heights.add(fh);
+  }
+  if (heights.size === 0) {
+    return [{ mergeQuality: 'highest', label: 'Best available', height: 0 }];
+  }
+  const sorted = [...heights].sort((a, b) => b - a);
+  const seen = new Set();
+  const out = [];
+  for (const rawH of sorted) {
+    const tier = ceilToMergeTier(rawH);
+    if (!tier || seen.has(tier.key)) continue;
+    seen.add(tier.key);
+    out.push({ mergeQuality: tier.key, label: tier.label, height: tier.h });
+  }
+  return out.length > 0 ? out : [{ mergeQuality: 'highest', label: 'Best available', height: 0 }];
+}
+
+function sanitizeMergeQuality(raw, format) {
+  if (format !== 'mp4' && format !== 'webm') return 'highest';
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (s && ALLOWED_MERGE_QUALITIES.has(s)) return s;
+  return 'highest';
+}
+
+function pumpServerQueue() {
+  while (activeYtdlpJobs < MAX_CONCURRENT_YTDLP_JOBS && jobWaitQueue.length > 0) {
+    const id = jobWaitQueue.shift();
+    const job = jobs.get(id);
+    if (!job) continue;
+    activeYtdlpJobs += 1;
+    runDownloadJob(id).finally(() => {
+      activeYtdlpJobs -= 1;
+      pumpServerQueue();
+    });
+  }
+}
+
+function scheduleServerJob(jobId) {
+  jobWaitQueue.push(jobId);
+  pumpServerQueue();
+}
+
+function jobQueuePosition(jobId) {
+  const i = jobWaitQueue.indexOf(jobId);
+  return i === -1 ? 0 : i + 1;
+}
+
+/** Accept raw video id or a full YouTube / YouTube Shorts URL (client may send either). */
+function normalizeVideoId(input) {
+  if (!input || typeof input !== 'string') return null;
+  const s = input.trim();
+  if (/^[a-zA-Z0-9_-]{11}$/.test(s)) return s;
+  try {
+    const u = new URL(s);
+    const host = u.hostname.replace(/^www\./, '');
+    if (host === 'youtu.be') {
+      const id = u.pathname.split('/').filter(Boolean)[0];
+      return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+      const v = u.searchParams.get('v');
+      if (v && /^[a-zA-Z0-9_-]{11}$/.test(v)) return v;
+      const parts = u.pathname.split('/').filter(Boolean);
+      for (const key of ['shorts', 'embed', 'live']) {
+        const i = parts.indexOf(key);
+        if (i !== -1 && parts[i + 1] && /^[a-zA-Z0-9_-]{11}$/.test(parts[i + 1])) {
+          return parts[i + 1];
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+app.get('/api/youtube/info/:videoId', async (req, res) => {
+  const stderrAcc = { value: '' };
+  try {
+    const videoId = decodeURIComponent(req.params.videoId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) {
+      return res.status(400).json({
+        error:
+          'Invalid video id (expected 11 characters). Paste a full youtube.com or youtu.be link, or restart the API server after updating.',
+      });
+    }
+    const url = `https://www.youtube.com/watch?v=${videoId}`;
+    const info = await fetchYoutubeDumpJson(url, stderrAcc);
+
+    const thumbnail =
+      info.thumbnail ||
+      (info.thumbnails && info.thumbnails.length > 0
+        ? info.thumbnails[info.thumbnails.length - 1].url
+        : `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`);
+
+    const availableVideoQualities = extractAvailableVideoQualities(info.formats);
+
+    res.json({
+      videoId,
+      title: info.title || videoId,
+      duration: info.duration || 0,
+      channelName: info.channel || info.uploader || '',
+      thumbnailUrl: thumbnail,
+      availableVideoQualities,
+    });
+  } catch (err) {
+    const emsg = err?.message ?? String(err);
+    console.error('Info error:', emsg);
+    let errorPayload;
+    try {
+      errorPayload = formatJobError(err, stderrAcc.value);
+    } catch {
+      errorPayload = emsg;
+    }
+    if (!res.headersSent) res.status(500).json({ error: errorPayload });
+  }
+});
+
+/** Legacy audio / fallback merge mapping when client sends abstract `quality` only. */
+const LEGACY_MERGE_FROM_QUALITY = {
+  best: 'highest',
+  high: '720p',
+  medium: '480p',
+  low: '360p',
+};
+
+function buildDownloadOpts(format, audioQuality, mergeQuality, outBase) {
+  const downloadOpts = {
+    output: `${outBase}.%(ext)s`,
+    noPlaylist: true,
+    progressTemplate: helpers.PROGRESS_STRING,
+    newline: true,
+    jsRuntime: resolveJsRuntimeOption(),
+  };
+  const extArgs = getYoutubeExtractorArgs();
+  if (extArgs) downloadOpts.extractorArgs = extArgs;
+
+  if (verifiedFfmpegDir) {
+    downloadOpts.ffmpegLocation = verifiedFfmpegDir;
+  }
+
+  if (format === 'mp3') {
+    downloadOpts.format = 'bestaudio[ext=m4a]/bestaudio';
+    downloadOpts.extractAudio = true;
+    downloadOpts.audioFormat = 'mp3';
+    downloadOpts.audioQuality =
+      audioQuality === 'best'
+        ? '0'
+        : audioQuality === 'high'
+          ? '2'
+          : audioQuality === 'medium'
+            ? '5'
+            : '9';
+  } else if (format === 'm4a') {
+    downloadOpts.format = 'bestaudio[ext=m4a]/bestaudio';
+  } else if (format === 'mp4') {
+    const mq = ALLOWED_MERGE_QUALITIES.has(mergeQuality) ? mergeQuality : 'highest';
+    downloadOpts.format =
+      MERGE_QUALITY_TO_FORMAT_STRING[mq] || MERGE_QUALITY_TO_FORMAT_STRING.highest;
+    downloadOpts.mergeOutputFormat = 'mp4';
+  } else if (format === 'webm') {
+    const mq = ALLOWED_MERGE_QUALITIES.has(mergeQuality) ? mergeQuality : 'highest';
+    downloadOpts.format =
+      MERGE_QUALITY_TO_FORMAT_STRING[mq] || MERGE_QUALITY_TO_FORMAT_STRING.highest;
+    downloadOpts.mergeOutputFormat = 'webm';
+  } else {
+    downloadOpts.format = 'bestaudio[ext=m4a]/bestaudio';
+    downloadOpts.extractAudio = true;
+    downloadOpts.audioFormat = 'mp3';
+  }
+
+  const extraCli = [...ytdlpJsRuntimesCliArgs(), ...ytdlpOptionalForceIpv4Args()];
+  if (extraCli.length > 0) {
+    downloadOpts.additionalOptions = extraCli;
+  }
+
+  return downloadOpts;
+}
+
+/** @returns {{ pct: number, indeterminate: false } | { indeterminate: true } | null} */
+function progressToPctResult(p) {
+  if (p.status !== 'downloading') return null;
+
+  let pct = p.percentage;
+  if (typeof pct !== 'number' || Number.isNaN(pct)) {
+    const raw = p.percentage_str?.replace(/%/g, '').trim();
+    if (raw) pct = parseFloat(raw);
+  }
+  if (typeof pct === 'number' && !Number.isNaN(pct)) {
+    return { pct: Math.min(99, Math.round(pct)), indeterminate: false };
+  }
+
+  if (p.total && p.downloaded != null && p.total > 0) {
+    return {
+      pct: Math.min(99, Math.round((p.downloaded / p.total) * 100)),
+      indeterminate: false,
+    };
+  }
+
+  if (p.downloaded != null && p.downloaded > 0) {
+    return { indeterminate: true };
+  }
+
+  return null;
+}
+
+function applyRawProgressLine(jobId, line) {
+  const prefix = '~ytdlp-progress-';
+  const i = line.indexOf(prefix);
+  if (i === -1) return;
+  const raw = line.slice(i + prefix.length).trim();
+  try {
+    const t = JSON.parse(raw);
+    const fc = Number(t.fragment_count);
+    const fi = Number(t.fragment_index);
+    const j = jobs.get(jobId);
+    if (!j) return;
+    if (Number.isFinite(fc) && fc > 0 && Number.isFinite(fi) && fi >= 0) {
+      j.progressIndeterminate = false;
+      j.pct = Math.min(99, Math.round((100 * fi) / fc));
+    }
+  } catch {
+    /* ignore malformed JSON */
+  }
+}
+
+function applyParsedProgress(jobId, p) {
+  const j = jobs.get(jobId);
+  if (!j) return;
+  const r = progressToPctResult(p);
+  if (r === null) return;
+  if (r.indeterminate) {
+    j.progressIndeterminate = true;
+    return;
+  }
+  j.progressIndeterminate = false;
+  j.pct = r.pct;
+}
+
+function stripAnsi(stderr) {
+  if (!stderr || typeof stderr !== 'string') return '';
+  return stderr.replace(/\u001b\[[0-9;]*m/g, '');
+}
+
+function extractLastYtDlpErrorLine(stderr) {
+  if (!stderr || typeof stderr !== 'string') return '';
+  const text = stripAnsi(stderr);
+  const lines = text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (line.startsWith('ERROR:')) return line.replace(/^ERROR:\s*/u, '').trim();
+  }
+
+  const hintRe =
+    /sign in to confirm|video unavailable|private video|unable to extract|unsupported url|http error\s*\d|this video is|not available|age-restricted|login required|bot|po.?token|requires premium|live event has ended|no video formats found|won'?t be merged|ffmpeg|ffprobe|not found|permission denied|traceback|fatal|errno|certificate|ssl|tls|operation not permitted|bad cpu|cannot execute|killed|signal|javascript runtime|js runtime/i;
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (/~ytdlp-progress-/.test(line)) continue;
+    if (hintRe.test(line)) return line.length > 450 ? `${line.slice(0, 447)}…` : line;
+  }
+
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (/~ytdlp-progress-/.test(line) || /^\[download\]\s/i.test(line)) continue;
+    if (line.length >= 10) return line.length > 450 ? `${line.slice(0, 447)}…` : line;
+  }
+  return '';
+}
+
+function formatJobError(err, stderrTail) {
+  const tail = (stderrTail || '').trim();
+  const stderrLine = extractLastYtDlpErrorLine(stderrTail);
+  let msg = err?.message || String(err) || 'Download failed';
+  if (stderrLine && /Unknown yt-dlp error/i.test(msg)) {
+    msg = msg.replace(/\bUnknown yt-dlp error\b/iu, stderrLine);
+  } else if (/Unknown yt-dlp error/i.test(msg) && tail.length > 0) {
+    const brief = appendCap(tail.replace(/\s+/gu, ' ').trim(), 420);
+    msg = msg.replace(/\bUnknown yt-dlp error\b/iu, brief);
+  }
+  if (!tail) return msg;
+  return `${msg}\n\n--- yt-dlp stderr (tail) ---\n${appendCap(tail, ERROR_TAIL_CAP)}`;
+}
+
+async function runDownloadJob(jobId) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+
+  const { videoId, format, audioQuality, mergeQuality } = job;
+  const outBase = join(tmpdir(), `meytdl-${jobId.slice(0, 8)}`);
+  const url = `https://www.youtube.com/watch?v=${videoId}`;
+
+  const stderrAcc = { value: '' };
+  let lineCarry = '';
+
+  const feedProgressLines = (chunk, alsoAppendStderr) => {
+    if (alsoAppendStderr) {
+      stderrAcc.value = appendCap(stderrAcc.value + chunk, STDERR_CAP);
+    }
+    lineCarry += chunk;
+    const parts = lineCarry.split(/\r?\n/);
+    lineCarry = parts.pop() ?? '';
+    for (const line of parts) {
+      applyRawProgressLine(jobId, line);
+    }
+  };
+
+  try {
+    job.status = 'downloading';
+    job.pct = 0;
+    job.progressIndeterminate = false;
+
+    const info = await fetchYoutubeDumpJson(url, stderrAcc);
+    const title = (info.title || videoId).replace(/[^a-zA-Z0-9 _-]/g, '').trim();
+
+    let effectiveMerge = mergeQuality;
+    if (format === 'mp4' || format === 'webm') {
+      const listed = extractAvailableVideoQualities(info.formats).map((q) => q.mergeQuality);
+      if (!listed.includes(effectiveMerge)) {
+        effectiveMerge = listed[0] || 'highest';
+      }
+    }
+
+    const downloadOpts = buildDownloadOpts(format, audioQuality, effectiveMerge, outBase);
+    const dl = ytdlp.download(url, downloadOpts);
+    dl.on('progress', (p) => applyParsedProgress(jobId, p));
+    dl.on('stderr', (data) => feedProgressLines(data, true));
+    dl.on('stdout', (data) => feedProgressLines(data, false));
+
+    await dl.run();
+
+    const prefix = `meytdl-${jobId.slice(0, 8)}`;
+    const wantExt = expectedExtForJobFormat(format);
+    const picked = await pickNewestJobOutput(prefix, wantExt);
+    if (!picked) {
+      if (format === 'mp4' || format === 'webm') {
+        throw new Error(
+          'No merged video file was produced (only separate video/audio fragments, or FFmpeg did not mux). Ensure FFmpeg works (see /api/health) and check yt-dlp stderr below.',
+        );
+      }
+      throw new Error('Download produced no output file');
+    }
+
+    const finalPath = picked.path;
+    const match = picked.name;
+    const data = await readFile(finalPath);
+    if (data.length < 1000) throw new Error('Downloaded file is too small');
+
+    const ext = (match.split('.').pop() || format).toLowerCase();
+
+    if (format === 'mp4' && ext !== 'mp4') {
+      await unlink(finalPath).catch(() => {});
+      throw new Error(
+        `Expected an MP4 video but got .${ext}. Ensure ffmpeg is installed (required to merge video+audio). Try WebM or M4A for audio only.`,
+      );
+    }
+    if (format === 'webm' && ['m4a', 'mp3', 'opus', 'ogg', 'aac'].includes(ext)) {
+      await unlink(finalPath).catch(() => {});
+      throw new Error(
+        `Expected a WebM/MKV video but got audio-only .${ext}. Try MP4 or another quality.`,
+      );
+    }
+
+    job.filePath = finalPath;
+    job.title = title;
+    job.dispositionName = `${title}.${ext}`;
+    job.pct = 100;
+    job.progressIndeterminate = false;
+    job.status = 'ready';
+  } catch (err) {
+    console.error('Download error:', err.message);
+    job.status = 'error';
+    job.error = formatJobError(err, stderrAcc.value);
+    job.pct = 0;
+    job.progressIndeterminate = false;
+
+    const dir = tmpdir();
+    const errPrefix = `meytdl-${jobId.slice(0, 8)}`;
+    const files = await readdir(dir).catch(() => []);
+    for (const f of files) {
+      if (f.startsWith(errPrefix)) unlink(join(dir, f)).catch(() => {});
+    }
+  }
+}
+
+app.post('/api/youtube/jobs', (req, res) => {
+  const { videoId: rawId, format = 'mp3', quality: audioQuality = 'best', mergeQuality: rawMerge } = req.body || {};
+  const videoId = normalizeVideoId(rawId);
+  if (!videoId) {
+    return res.status(400).json({ error: 'videoId is required (11-character id or YouTube / Shorts URL)' });
+  }
+  if (!ffmpegHealth.ok) {
+    return res.status(503).json({
+      error: `FFmpeg is not available for this server (${ffmpegHealth.detail}). Install ffmpeg (e.g. brew install ffmpeg) or ensure the app can download bundled FFmpeg on first start.`,
+    });
+  }
+
+  let mergeQuality = sanitizeMergeQuality(rawMerge, format);
+  if ((format === 'mp4' || format === 'webm') && (!rawMerge || !ALLOWED_MERGE_QUALITIES.has(String(rawMerge).trim()))) {
+    mergeQuality = LEGACY_MERGE_FROM_QUALITY[audioQuality] || 'highest';
+  }
+
+  const jobId = randomUUID();
+  jobs.set(jobId, {
+    status: 'queued',
+    pct: 0,
+    error: null,
+    filePath: null,
+    title: null,
+    dispositionName: null,
+    progressIndeterminate: false,
+    videoId,
+    format,
+    audioQuality,
+    mergeQuality,
+  });
+
+  res.json({ jobId });
+
+  scheduleServerJob(jobId);
+});
+
+app.get('/api/youtube/jobs/:jobId/status', (req, res) => {
+  const job = jobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ error: 'Unknown job' });
+  }
+  const queuePosition = job.status === 'queued' ? jobQueuePosition(req.params.jobId) : 0;
+  res.json({
+    pct: job.pct,
+    status: job.status,
+    error: job.error,
+    progressIndeterminate: job.progressIndeterminate,
+    queuePosition,
+    queueLength: jobWaitQueue.length,
+    activeJobs: activeYtdlpJobs,
+    maxConcurrentJobs: MAX_CONCURRENT_YTDLP_JOBS,
+  });
+});
+
+app.get('/api/youtube/jobs/:jobId/file', async (req, res) => {
+  const { jobId } = req.params;
+  const job = jobs.get(jobId);
+  if (!job || job.status !== 'ready' || !job.filePath) {
+    return res.status(404).json({ error: 'File not ready or already downloaded' });
+  }
+
+  try {
+    const data = await readFile(job.filePath);
+    const name = job.dispositionName || 'download.bin';
+    const ext = name.split('.').pop()?.toLowerCase() || 'bin';
+    const mimeMap = {
+      mp3: 'audio/mpeg',
+      m4a: 'audio/mp4',
+      mp4: 'video/mp4',
+      webm: 'video/webm',
+      mkv: 'video/x-matroska',
+      opus: 'audio/opus',
+      ogg: 'audio/ogg',
+    };
+
+    res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
+    res.setHeader('Content-Length', data.length);
+    res.setHeader('Content-Disposition', `attachment; filename="${name.replace(/"/g, '')}"`);
+    res.send(data);
+
+    unlink(job.filePath).catch(() => {});
+    jobs.delete(jobId);
+  } catch (err) {
+    console.error('File send error:', err.message);
+    if (!res.headersSent) res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    status: 'ok',
+    appVersion: readAppVersionFromDisk(),
+    ffmpegOk: ffmpegHealth.ok,
+    ffmpegDir: ffmpegHealth.dir,
+    ffmpegDetail: ffmpegHealth.detail,
+    ytdlpBinary: resolveYtdlpBinaryPath() ?? null,
+    ytdlpVersion: ytdlpVersionLine || null,
+  });
+});
+
+if (IS_PROD) {
+  app.use(
+    express.static(DIST_DIR, {
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('.html')) {
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        }
+      },
+    }),
+  );
+  // Express 5 / path-to-regexp v8 rejects legacy wildcards like app.get('*', …); use middleware after static.
+  app.use((req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+    if (req.path.startsWith('/api')) return next();
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.sendFile(join(DIST_DIR, 'index.html'), (err) => {
+      if (err) next(err);
+    });
+  });
+}
+
+async function main() {
+  await ensureFfmpegAndCreateYtDlp();
+  app.listen(PORT, LISTEN_HOST, () => {
+    console.log(`[yt-proxy] App version ${readAppVersionFromDisk()}`);
+    console.log(`YouTube proxy running at http://${LISTEN_HOST}:${PORT}${IS_PROD ? ' (production)' : ''}`);
+    if (IS_PROD) console.log(`[yt-proxy] Serving static files from ${DIST_DIR}`);
+    console.log(
+      `[yt-proxy] Job queue: max ${MAX_CONCURRENT_YTDLP_JOBS} concurrent yt-dlp job(s) (set MAX_CONCURRENT_YTDLP_JOBS to change)`,
+    );
+    console.log('[yt-proxy] Job polling: GET /api/youtube/jobs/:jobId/status (required for download progress)');
+  });
+}
+
+main().catch((e) => {
+  console.error('[yt-proxy] Fatal startup error:', e);
+  process.exit(1);
+});

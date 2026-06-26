@@ -1,0 +1,66 @@
+export type DownloadFormat = 'mp3' | 'mp4' | 'm4a' | 'webm';
+export type DownloadQuality = 'best' | 'high' | 'medium' | 'low';
+export type DownloadStatus = 'queued' | 'fetching-info' | 'downloading' | 'complete' | 'error';
+
+/** One selectable video merge tier from the server (yt-dlp mergevideo quality). */
+export interface VideoQualityOption {
+  mergeQuality: string;
+  label: string;
+  height: number;
+}
+
+export interface VideoInfo {
+  videoId: string;
+  title: string;
+  duration: number;
+  channelName: string;
+  thumbnailUrl: string;
+  availableVideoQualities: VideoQualityOption[];
+}
+
+export interface DownloadItem {
+  id: string;
+  videoId: string;
+  url: string;
+  title: string;
+  channelName: string;
+  thumbnailUrl: string;
+  duration: number;
+  format: DownloadFormat;
+  quality: DownloadQuality;
+  /** mp4/webm: yt-dlp merge tier (e.g. 1080p). */
+  mergeQuality?: string | null;
+  mergeQualityLabel?: string | null;
+  status: DownloadStatus;
+  progress: string;
+  /** 0–100 while downloading (from yt-dlp) */
+  progressPct: number;
+  /** True when yt-dlp is active but byte total is unknown (show indeterminate bar) */
+  progressIndeterminate: boolean;
+  error: string | null;
+  addedAt: number;
+  completedAt: number | null;
+  fileSize: number | null;
+}
+
+export interface LibraryEntry {
+  id: string;
+  videoId: string;
+  title: string;
+  channelName: string;
+  thumbnailUrl: string;
+  duration: number;
+  format: DownloadFormat;
+  quality: DownloadQuality;
+  mergeQuality?: string | null;
+  mergeQualityLabel?: string | null;
+  fileSize: number;
+  downloadedAt: number;
+}
+
+export interface UserSettings {
+  defaultFormat: DownloadFormat;
+  defaultQuality: DownloadQuality;
+}
+
+export type Tab = 'download' | 'library';
