@@ -32,7 +32,10 @@ Useful scripts:
 - `npm run server` - proxy only
 - `npm run dev:status` - runtime health/status
 - `npm run build` - production build + build version metadata
+- `npm run smoke:download -- BASE_URL [APP_VERSION]` - health + real-download smoke test
+- `npm run update:ytdlp` - refresh and verify the embedded `yt-dlp` binary
 - `npm run start:prod` - serve built app and API on `127.0.0.1:3000`
+- `npm run deploy` - staged Docker deployment with smoke tests and rollback
 
 ## API overview
 

@@ -1,0 +1,94 @@
+#!/usr/bin/env node
+
+const baseUrl = (process.argv[2] || 'http://127.0.0.1:3000').replace(/\/$/u, '');
+const expectedAppVersion = process.argv[3] || null;
+// Short CC BY 3.0 YouTube fixture archived/documented by Wikimedia Commons.
+// https://commons.wikimedia.org/wiki/File:That's_ONE_way_to_pass_a_driving_test_-_Romeo_-shorts.webm
+const testVideoId = process.env.SMOKE_VIDEO_ID || 'Zl-HU2U85lI';
+const maxWaitMs = Number.parseInt(process.env.SMOKE_MAX_WAIT_MS || '120000', 10);
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+async function fetchJson(path, init) {
+  const response = await fetch(`${baseUrl}${path}`, {
+    ...init,
+    signal: AbortSignal.timeout(15_000),
+  });
+  const text = await response.text();
+  let body = {};
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`${path} returned invalid JSON (${response.status}): ${text.slice(0, 300)}`);
+  }
+  if (!response.ok) {
+    throw new Error(`${path} failed (${response.status}): ${body.error || text}`);
+  }
+  return body;
+}
+
+function assertFreshYtDlp(version) {
+  const match = String(version || '').match(/^(\d{4})\.(\d{2})\.(\d{2})/u);
+  assert(match, `health returned an invalid yt-dlp version: ${version}`);
+  const releaseTime = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const ageDays = Math.floor((Date.now() - releaseTime) / 86_400_000);
+  assert(ageDays <= 90, `yt-dlp ${version} is ${ageDays} days old`);
+}
+
+async function waitForJob(jobId) {
+  const deadline = Date.now() + maxWaitMs;
+  let lastStatus = 'unknown';
+  while (Date.now() < deadline) {
+    const status = await fetchJson(`/api/youtube/jobs/${encodeURIComponent(jobId)}/status`);
+    lastStatus = status.status || lastStatus;
+    if (status.status === 'ready') return;
+    if (status.status === 'error') throw new Error(status.error || 'download job failed');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(`download job timed out after ${maxWaitMs}ms (last status: ${lastStatus})`);
+}
+
+try {
+  const health = await fetchJson('/api/health');
+  assert(health.status === 'ok', `unexpected health status: ${health.status}`);
+  assert(health.ffmpegOk === true, `ffmpeg is not healthy: ${health.ffmpegDetail || 'unknown'}`);
+  assertFreshYtDlp(health.ytdlpVersion);
+  if (expectedAppVersion) {
+    assert(
+      health.appVersion === expectedAppVersion,
+      `expected app ${expectedAppVersion}, received ${health.appVersion}`,
+    );
+  }
+
+  const info = await fetchJson(`/api/youtube/info/${encodeURIComponent(testVideoId)}`);
+  assert(info.videoId === testVideoId, `metadata returned unexpected video id: ${info.videoId}`);
+
+  const started = await fetchJson('/api/youtube/jobs', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      videoId: testVideoId,
+      format: 'm4a',
+      quality: 'low',
+    }),
+  });
+  assert(started.jobId, 'download start did not return a job id');
+  await waitForJob(started.jobId);
+
+  const fileResponse = await fetch(
+    `${baseUrl}/api/youtube/jobs/${encodeURIComponent(started.jobId)}/file`,
+    { signal: AbortSignal.timeout(30_000) },
+  );
+  assert(fileResponse.ok, `download file failed with HTTP ${fileResponse.status}`);
+  const file = await fileResponse.arrayBuffer();
+  assert(file.byteLength >= 1_000, `downloaded test file is too small (${file.byteLength} bytes)`);
+
+  console.log(
+    `[smoke-download] passed app=${health.appVersion} yt-dlp=${health.ytdlpVersion} video=${testVideoId} bytes=${file.byteLength}`,
+  );
+} catch (error) {
+  console.error(`[smoke-download] failed: ${error?.message || error}`);
+  process.exit(1);
+}

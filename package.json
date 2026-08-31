@@ -1,7 +1,7 @@
 {
   "name": "meyoutubedownloader",
   "private": true,
-  "version": "1.1.23",
+  "version": "1.1.24",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -17,6 +17,8 @@
     "server": "node server/youtube-proxy.js",
     "start:prod": "PORT=3000 node server/youtube-proxy.js",
     "build": "tsc -b && vite build && node scripts/write-build-version.mjs",
+    "smoke:download": "node scripts/smoke-download.mjs",
+    "update:ytdlp": "node scripts/update-ytdlp.mjs",
     "deploy": "bash scripts/deploy.sh",
     "deploy:skip-build": "bash scripts/deploy.sh --skip-build",
     "lint": "eslint .",

@@ -1,0 +1,7 @@
+interface:
+  display_name: "Operation Integrity"
+  short_description: "Protect state across consequential operations"
+  default_prompt: "Use $operation-integrity to perform this state-changing operation with explicit invariants, recovery, and verification."
+
+policy:
+  allow_implicit_invocation: true
