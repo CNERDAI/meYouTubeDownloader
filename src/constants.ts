@@ -22,6 +22,9 @@ export const PROXY_BASE = '';
  */
 export const PROXY_SIGNUP_URL = 'https://www.webshare.io/?referral_code=1k4676t93mma';
 
+/** Public source code for this app. Shown in the footer. */
+export const GITHUB_URL = 'https://github.com/CNERDAI/meYouTubeDownloader';
+
 export const FORMAT_LABELS: Record<string, string> = {
   mp3: 'MP3 (Audio)',
   m4a: 'M4A (Audio)',

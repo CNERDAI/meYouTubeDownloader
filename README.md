@@ -1,10 +1,29 @@
 # meYouTubeDownloader
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Node.js 22+](https://img.shields.io/badge/Node.js-22%2B-339933.svg)](https://nodejs.org/)
+[![Docker ready](https://img.shields.io/badge/Docker-ready-2496ED.svg)](#host-it-yourself)
+[![Live demo](https://img.shields.io/badge/Live-demo-e11d48.svg)](https://meyoutubedownloader.cnerd.ai/)
+
 A simple web app for saving YouTube audio and video, plus the video details and transcript. Paste a link, pick a format, and download. Run it on your own computer or host it on your own server.
 
 **Try it:** [https://meyoutubedownloader.cnerd.ai/](https://meyoutubedownloader.cnerd.ai/)
 
 > Only download content you have the right to use. You are responsible for following YouTube's Terms of Service and copyright law.
+
+## Contents
+
+- [What it does](#what-it-does)
+- [Quick start](#quick-start-your-own-computer)
+- [Proxy setup](#proxy-setup)
+- [Host it yourself](#host-it-yourself)
+- [Settings](#settings)
+- [Commands](#commands)
+- [API](#api)
+- [Troubleshooting](#troubleshooting)
+- [Contributing](#contributing)
+- [Security](#security)
+- [License](#license)
 
 ## What it does
 
@@ -188,8 +207,25 @@ The `npm run deploy` commands call the owner's private server scripts, which are
 
 Download as MP3 or M4A here, then import the file into meAudioEditor to trim, clean up, and export.
 
+## Contributing
+
+Bug reports and pull requests are welcome.
+
+1. Open an [issue](https://github.com/CNERDAI/meYouTubeDownloader/issues) first for larger changes so we can agree on the approach.
+2. Fork the repo and create a branch for your change.
+3. Run `npm run lint` and `npm test` before you open a pull request.
+4. Keep pull requests small and explain what changed and why.
+
+See [CHANGELOG.md](CHANGELOG.md) for release history and [ROADMAP.md](ROADMAP.md) for planned work.
+
+## Security
+
+- Never commit your `.env` file or proxy login. `.env` is ignored by git.
+- Do not paste proxy URLs, passwords, or tokens into issues or pull requests.
+- If you find a security problem, please report it privately through [GitHub security advisories](https://github.com/CNERDAI/meYouTubeDownloader/security/advisories/new) and not in a public issue.
+
 ## License
 
-[MIT](LICENSE). Built by Michael Kintner, CNERD, Inc.
+[MIT](LICENSE). Developed by CNerd dba of LandWorks Services LLC by Michael Kintner.
 
 This project is not affiliated with or endorsed by YouTube or Google.

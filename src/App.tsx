@@ -13,7 +13,7 @@ import { LibraryView } from './features/library/LibraryView';
 import { enqueueDownload } from './services/download-manager';
 import { useDownloadStore } from './state/download-store';
 import type { Tab, VideoInfo, DownloadFormat, DownloadQuality } from './types';
-import { readVersionFromIndexHtml } from './constants';
+import { GITHUB_URL, readVersionFromIndexHtml } from './constants';
 import { fetchRuntimeAppVersion } from './services/youtube-service';
 
 function applyVersionToDocument(version: string) {
@@ -115,9 +115,13 @@ export default function App() {
       <footer className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 px-4 py-2 bg-surface-900 border-t border-surface-700 text-[10px] shrink-0">
         <span className="whitespace-nowrap shrink-0 tabular-nums text-slate-400 font-medium">
           meYouTubeDownloader v{displayVersion || '…'}
+          <span className="text-slate-600 mx-1.5" aria-hidden="true">|</span>
+          <a href={GITHUB_URL} target="_blank" rel="noopener noreferrer" className="text-slate-400 hover:text-white underline underline-offset-2">
+            GitHub
+          </a>
         </span>
         <span className="text-slate-500 text-center truncate min-w-0 px-1">
-          Developed by CNerd Inc / LandWorks Services LLC by Michael Kintner
+          Developed by CNerd dba of LandWorks Services LLC by Michael Kintner
         </span>
         <span className="whitespace-nowrap shrink-0 tabular-nums text-slate-500">
           {downloads.filter((d) => d.status === 'downloading' || d.status === 'fetching-info').length > 0

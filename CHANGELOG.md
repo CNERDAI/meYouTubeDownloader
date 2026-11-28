@@ -3,6 +3,10 @@
 ## Unreleased
 - AI documentation scaffold added.
 
+## 1.2.8 - 2026-11-28
+- Footer now reads "Developed by CNerd dba of LandWorks Services LLC by Michael Kintner" and includes a GitHub link.
+- README: added badges, table of contents, contributing, and security sections.
+
 ## 1.2.7 - 2026-11-28
 - Added the `YTDLP_PROXY` setting and optional `.env` file so anyone can run the app with their own proxy account. The proxy URL is passed to yt-dlp through the environment and is never logged or returned by the API.
 - `/api/health` now reports `proxyConfigured` (true or false only).
