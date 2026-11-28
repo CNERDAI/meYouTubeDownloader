@@ -4,6 +4,8 @@ import type { DownloadFormat, DownloadQuality } from '../types';
 const STORAGE_KEY = 'meytdl-settings';
 
 interface SettingsState {
+  includeDetails: boolean;
+  setIncludeDetails: (value: boolean) => void;
   defaultFormat: DownloadFormat;
   defaultQuality: DownloadQuality;
 
@@ -11,12 +13,13 @@ interface SettingsState {
   setDefaultQuality: (quality: DownloadQuality) => void;
 }
 
-function loadSettings(): { defaultFormat: DownloadFormat; defaultQuality: DownloadQuality } {
+function loadSettings(): { defaultFormat: DownloadFormat; defaultQuality: DownloadQuality; includeDetails: boolean } {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
+        includeDetails: parsed.includeDetails === true,
         defaultFormat: parsed.defaultFormat || 'mp3',
         defaultQuality: parsed.defaultQuality || 'best',
       };
@@ -24,10 +27,10 @@ function loadSettings(): { defaultFormat: DownloadFormat; defaultQuality: Downlo
   } catch {
     // Fall through to defaults
   }
-  return { defaultFormat: 'mp3', defaultQuality: 'best' };
+  return { includeDetails: false, defaultFormat: 'mp3', defaultQuality: 'best' };
 }
 
-function persist(state: { defaultFormat: DownloadFormat; defaultQuality: DownloadQuality }) {
+function persist(state: { defaultFormat: DownloadFormat; defaultQuality: DownloadQuality; includeDetails: boolean }) {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch {
@@ -40,6 +43,7 @@ export const useSettingsStore = create<SettingsState>((set) => {
 
   return {
     ...initial,
+    setIncludeDetails: (includeDetails) => set(s => { persist({ ...s, includeDetails }); return { includeDetails }; }),
 
     setDefaultFormat: (defaultFormat) =>
       set((s) => {

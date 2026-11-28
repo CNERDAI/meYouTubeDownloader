@@ -3,12 +3,12 @@ import { Button } from '../../components/ui/Button';
 import { useDownloadStore } from '../../state/download-store';
 import { FORMAT_LABELS, QUALITY_LABELS } from '../../constants';
 import { formatDuration, formatFileSize } from '../../utils/format-time';
+import type { DownloadItem } from '../../types';
 
 const progressBarClass =
   'w-full h-1.5 rounded-full overflow-hidden accent-brand-500 [&::-webkit-progress-bar]:bg-surface-800 [&::-webkit-progress-value]:bg-brand-500 [&::-moz-progress-bar]:bg-brand-500';
 
-export function DownloadQueue() {
-  const downloads = useDownloadStore((s) => s.downloads);
+export function DownloadQueue({ downloads }: { downloads: DownloadItem[] }) {
   const removeDownload = useDownloadStore((s) => s.removeDownload);
   const clearCompleted = useDownloadStore((s) => s.clearCompleted);
 
@@ -21,7 +21,7 @@ export function DownloadQueue() {
   return (
     <div className="w-full max-w-2xl mx-auto mt-6">
       <div className="flex items-center justify-between mb-3">
-        <h2 className="text-sm font-semibold text-white">Downloads</h2>
+        <h2 className="text-sm font-semibold text-white">Activity</h2>
         {hasCompleted && (
           <Button variant="ghost" size="sm" onClick={clearCompleted}>
             Clear completed
@@ -57,7 +57,7 @@ export function DownloadQueue() {
                     <span>· {QUALITY_LABELS[item.quality]}</span>
                   ) : null}
                   {item.duration > 0 && <span>{formatDuration(item.duration)}</span>}
-                  {item.fileSize && <span>{formatFileSize(item.fileSize)}</span>}
+                  {!!item.fileSize && <span>{formatFileSize(item.fileSize)}</span>}
                 </div>
                 {showProgressBar(item.status) && (
                   <div className="mt-2 space-y-1">

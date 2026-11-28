@@ -1,4 +1,5 @@
-export type DownloadFormat = 'mp3' | 'mp4' | 'm4a' | 'webm';
+import type { VideoDetails, TranscriptMode } from './details';
+export type DownloadFormat = 'mp3' | 'mp4' | 'm4a' | 'webm' | 'details';
 export type DownloadQuality = 'best' | 'high' | 'medium' | 'low';
 export type DownloadStatus = 'queued' | 'fetching-info' | 'downloading' | 'complete' | 'error';
 
@@ -19,6 +20,8 @@ export interface VideoInfo {
 }
 
 export interface DownloadItem {
+  includeDetails?: boolean;
+  transcriptMode?: TranscriptMode;
   id: string;
   videoId: string;
   url: string;
@@ -44,6 +47,11 @@ export interface DownloadItem {
 }
 
 export interface LibraryEntry {
+  includeDetails?: boolean;
+  transcriptMode?: TranscriptMode;
+  jobId?: string;
+  details?: VideoDetails;
+  saved?: boolean;
   id: string;
   videoId: string;
   title: string;
@@ -63,4 +71,4 @@ export interface UserSettings {
   defaultQuality: DownloadQuality;
 }
 
-export type Tab = 'download' | 'library';
+export type Tab = 'download' | 'library' | 'settings';

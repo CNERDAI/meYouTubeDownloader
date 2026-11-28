@@ -14,8 +14,8 @@ function assert(condition, message) {
 async function fetchJson(path, init) {
   const response = await fetch(`${baseUrl}${path}`, {
     ...init,
-    signal: AbortSignal.timeout(15_000),
-  });
+    signal: AbortSignal.timeout(path.startsWith('/api/youtube/info/') ? 90_000 : 15_000),
+  }).catch(error => { throw new Error(`${path}: ${error.message}`); });
   const text = await response.text();
   let body = {};
   try {
@@ -72,6 +72,7 @@ try {
       videoId: testVideoId,
       format: 'm4a',
       quality: 'low',
+      includeDetails: process.env.SMOKE_DETAILS === '1',
     }),
   });
   assert(started.jobId, 'download start did not return a job id');
@@ -85,6 +86,20 @@ try {
   const file = await fileResponse.arrayBuffer();
   assert(file.byteLength >= 1_000, `downloaded test file is too small (${file.byteLength} bytes)`);
 
+  if (process.env.SMOKE_DETAILS === '1') {
+    assert(health.transcription?.ready, 'transcription engine/model is not ready');
+    const deadline = Date.now() + Math.max(maxWaitMs, 600000);
+    let details;
+    do {
+      details = await fetchJson(`/api/youtube/jobs/${encodeURIComponent(started.jobId)}/details`);
+      if (details.stage === 'error') throw new Error(details.error || 'enrichment failed');
+      if (details.stage === 'complete') break;
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    } while (Date.now() < deadline);
+    assert(details.stage === 'complete' && details.transcript?.text?.trim(), 'complete transcript was not produced');
+    assert(details.metadata?.videoId === testVideoId, 'details video identity mismatch');
+    console.log(`[smoke-details] source=${details.transcript.source} language=${details.transcript.language} characters=${details.transcript.text.length}`);
+  }
   console.log(
     `[smoke-download] passed app=${health.appVersion} yt-dlp=${health.ytdlpVersion} video=${testVideoId} bytes=${file.byteLength}`,
   );

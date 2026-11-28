@@ -1,3 +1,4 @@
+import type { TranscriptMode } from '../types/details';
 /**
  * YouTube download client via a local proxy server.
  *
@@ -20,6 +21,32 @@ export interface JobStatusExtra {
   queueLength: number;
   activeJobs: number;
   maxConcurrentJobs: number;
+}
+
+const TRANSIENT_FETCH_ATTEMPTS = 4;
+const POLL_INTERVAL_MS = 750;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithTransientRetry(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  attempts = TRANSIENT_FETCH_ATTEMPTS,
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await fetch(input, init);
+      if (response.status < 500 || attempt === attempts) return response;
+    } catch (error) {
+      lastError = error;
+      if (attempt === attempts) throw error;
+    }
+    await sleep(500 * attempt);
+  }
+  throw lastError instanceof Error ? lastError : new Error('Network request failed');
 }
 
 function statusExtra(status: string): JobStatusExtra {
@@ -89,6 +116,18 @@ export async function checkProxyHealth(): Promise<boolean> {
   }
 }
 
+/** Whether the server has an outbound proxy set. null when the server cannot be reached. */
+export async function fetchProxyConfigured(): Promise<boolean | null> {
+  try {
+    const res = await fetch(`${PROXY_BASE}/api/health`, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { proxyConfigured?: boolean };
+    return typeof data.proxyConfigured === 'boolean' ? data.proxyConfigured : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Version running on the API (package.json / build-version.json), not the JS bundle. */
 export async function fetchRuntimeAppVersion(): Promise<string | null> {
   try {
@@ -103,7 +142,7 @@ export async function fetchRuntimeAppVersion(): Promise<string | null> {
 }
 
 export async function getVideoInfo(videoId: string): Promise<VideoInfo> {
-  const res = await fetch(`${PROXY_BASE}/api/youtube/info/${videoId}`);
+  const res = await fetch(`${PROXY_BASE}/api/youtube/info/${videoId}`, {signal: AbortSignal.timeout(120000)});
   if (!res.ok) {
     const raw = await res.text().catch(() => '');
     let message = '';
@@ -135,11 +174,11 @@ export async function getVideoInfo(videoId: string): Promise<VideoInfo> {
 async function waitForJobComplete(
   jobId: string,
   onProgress?: (pct: number, progressIndeterminate: boolean, extra?: JobStatusExtra) => void,
-): Promise<void> {
+): Promise<{ fileSize: number; filename: string }> {
   const base = PROXY_BASE || '';
   const qid = encodeURIComponent(jobId);
   for (;;) {
-    const res = await fetch(`${base}/api/youtube/jobs/${qid}/status`);
+    const res = await fetchWithTransientRetry(`${base}/api/youtube/jobs/${qid}/status`);
     if (!res.ok) {
       const ct = res.headers.get('content-type') || '';
       if (res.status === 404 && !ct.includes('application/json')) {
@@ -159,6 +198,8 @@ async function waitForJobComplete(
       queueLength?: number;
       activeJobs?: number;
       maxConcurrentJobs?: number;
+      fileSize?: number;
+      filename?: string;
     };
     if (data.status === 'error') {
       throw new Error(data.error || 'Download failed');
@@ -175,8 +216,16 @@ async function waitForJobComplete(
       data.progressIndeterminate === true,
       extra,
     );
-    if (data.status === 'ready') return;
-    await new Promise((r) => setTimeout(r, 250));
+    if (data.status === 'ready') {
+      return {
+        fileSize: typeof data.fileSize === 'number' ? data.fileSize : 0,
+        filename:
+          typeof data.filename === 'string' && data.filename
+            ? data.filename
+            : `youtube-${jobId}`,
+      };
+    }
+    await sleep(POLL_INTERVAL_MS);
   }
 }
 
@@ -186,9 +235,12 @@ export async function downloadMedia(
   quality: DownloadQuality,
   onProgress?: (pct: number, progressIndeterminate: boolean, extra?: JobStatusExtra) => void,
   mergeQuality?: string | null,
-): Promise<{ blob: Blob; filename: string; fileSize: number }> {
+  includeDetails = false,
+  onStarted?: (jobId: string) => void,
+  transcriptMode: TranscriptMode = 'captions-first',
+): Promise<{ downloadUrl: string; filename: string; fileSize: number }> {
   const base = PROXY_BASE || '';
-  const body: Record<string, unknown> = { videoId, format, quality };
+  const body: Record<string, unknown> = { videoId, format, quality, includeDetails, transcriptMode };
   if (mergeQuality && (format === 'mp4' || format === 'webm')) {
     body.mergeQuality = mergeQuality;
   }
@@ -208,34 +260,30 @@ export async function downloadMedia(
 
   const jobId = startBody.jobId;
   if (!jobId) throw new Error('Server did not return a job id');
+  onStarted?.(jobId);
 
-  await waitForJobComplete(jobId, onProgress);
+  const completed = await waitForJobComplete(jobId, onProgress);
+  if (format === 'details') return { downloadUrl: '', filename: '', fileSize: 0 };
   onProgress?.(95, true, statusExtra('fetching-file'));
 
-  const fileRes = await fetch(`${base}/api/youtube/jobs/${encodeURIComponent(jobId)}/file`);
-  if (!fileRes.ok) {
-    const body = await fileRes.json().catch(() => ({ error: 'Download failed' }));
-    throw new Error(body.error || `HTTP ${fileRes.status}`);
-  }
-
-  const blob = await fileRes.blob();
+  const encodedJobId = encodeURIComponent(jobId);
   onProgress?.(99, false, statusExtra('saving-file'));
-  if (blob.size < 1000) {
+  if (completed.fileSize < 1000) {
     throw new Error('Downloaded file is too small — extraction may have failed');
   }
 
-  const disposition = fileRes.headers.get('Content-Disposition') || '';
-  const match = disposition.match(/filename="?([^"]+)"?/);
-  const filename = match?.[1] || `youtube-${videoId}.${format}`;
-
-  return { blob, filename, fileSize: blob.size };
+  return {
+    downloadUrl: `${base}/api/youtube/jobs/${encodedJobId}/file`,
+    filename: completed.filename || `youtube-${videoId}.${format}`,
+    fileSize: completed.fileSize,
+  };
 }
 
-export function triggerBrowserDownload(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
+export function triggerBrowserDownload(downloadUrl: string, filename: string) {
   const a = document.createElement('a');
-  a.href = url;
+  a.href = downloadUrl;
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
 }

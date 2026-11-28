@@ -1,5 +1,6 @@
+import type { TranscriptMode } from '../types/details';
 import { useDownloadStore } from '../state/download-store';
-import { useLibraryStore } from '../state/library-store';
+import { useLibraryStore, initializeLibrary, monitorDetails } from '../state/library-store';
 import {
   getVideoInfo,
   downloadMedia,
@@ -7,7 +8,7 @@ import {
   extractVideoId,
   checkProxyHealth,
 } from './youtube-service';
-import type { DownloadFormat, DownloadQuality, LibraryEntry } from '../types';
+import type { DownloadFormat, DownloadQuality, LibraryEntry, VideoInfo } from '../types';
 import { MAX_CONCURRENT_DOWNLOADS } from '../constants';
 import type { JobStatusExtra } from './youtube-service';
 
@@ -19,7 +20,11 @@ export async function enqueueDownload(
   quality: DownloadQuality,
   mergeQuality?: string | null,
   mergeQualityLabel?: string | null,
+  includeDetails = false,
+  preview?: VideoInfo,
+  transcriptMode: TranscriptMode = 'captions-first',
 ) {
+  includeDetails = includeDetails || format === 'details' || transcriptMode === 'audio';
   const videoId = extractVideoId(url);
   if (!videoId) throw new Error('Invalid YouTube URL');
 
@@ -32,14 +37,17 @@ export async function enqueueDownload(
     );
   }
 
+  await initializeLibrary();
   const store = useDownloadStore.getState();
   const id = store.addDownload({
     videoId,
+    includeDetails,
+    transcriptMode,
     url,
-    title: `Loading... (${videoId})`,
-    channelName: '',
-    thumbnailUrl: '',
-    duration: 0,
+    title: preview?.title || `Loading... (${videoId})`,
+    channelName: preview?.channelName || '',
+    thumbnailUrl: preview?.thumbnailUrl || '',
+    duration: preview?.duration || 0,
     format,
     quality,
     mergeQuality: format === 'mp4' || format === 'webm' ? mergeQuality ?? null : null,
@@ -84,7 +92,9 @@ async function processItem(id: string) {
     store.updateProgress(id, 'Fetching video info…');
     store.updateProgressPct(id, 8);
 
-    const info = await getVideoInfo(item.videoId);
+    const info = item.format === 'details' && !item.title.startsWith('Loading...')
+      ? { videoId: item.videoId, title: item.title, channelName: item.channelName, thumbnailUrl: item.thumbnailUrl, duration: item.duration }
+      : await getVideoInfo(item.videoId);
 
     useDownloadStore.setState((s) => ({
       downloads: s.downloads.map((d) =>
@@ -114,20 +124,24 @@ async function processItem(id: string) {
       return Math.round(15 + (bounded * 80) / 100);
     };
 
-    const { blob, filename, fileSize } = await downloadMedia(
+    const libraryEntry: LibraryEntry = { id, videoId: item.videoId, title: info.title, channelName: info.channelName, thumbnailUrl: info.thumbnailUrl, duration: info.duration, format: item.format, quality: item.quality, mergeQuality: item.mergeQuality, mergeQualityLabel: item.mergeQualityLabel, fileSize: 0, downloadedAt: Date.now(), includeDetails: item.includeDetails, transcriptMode: item.transcriptMode, saved: false };
+    useLibraryStore.getState().addEntry(libraryEntry);
+    const { downloadUrl, filename, fileSize } = await downloadMedia(
       item.videoId,
       item.format,
       item.quality,
       (pct, progressIndeterminate, extra?: JobStatusExtra) => {
         const uiPct = mapPhasePct(pct, extra?.status);
         useDownloadStore.getState().updateJobProgress(id, uiPct, progressIndeterminate);
-        let line = 'Preparing download…';
+        let line = item.format === 'details' ? 'Getting details…' : 'Preparing download…';
         if (extra?.status === 'queued' && extra.queuePosition > 0) {
           line = `Waiting for a server slot… #${extra.queuePosition} in queue (${extra.activeJobs}/${extra.maxConcurrentJobs} active)`;
         } else if (extra?.status === 'fetching-file') {
           line = 'Finalizing and fetching file…';
         } else if (extra?.status === 'saving-file') {
-          line = 'Saving file…';
+          line = 'Starting browser download…';
+        } else if (item.format === 'details') {
+          line = extra?.status === 'queued' ? 'Waiting to get details…' : 'Getting details and transcript…';
         } else if (progressIndeterminate) {
           line = 'Downloading…';
         } else if (pct > 0) {
@@ -136,27 +150,19 @@ async function processItem(id: string) {
         useDownloadStore.getState().updateProgress(id, line);
       },
       item.mergeQuality ?? undefined,
+      item.includeDetails,
+      jobId => {
+        useLibraryStore.getState().updateEntry(id, { jobId });
+        if (item.includeDetails) void monitorDetails(id, jobId);
+      },
+      item.transcriptMode,
     );
 
-    triggerBrowserDownload(blob, filename);
+    if (item.format !== 'details') triggerBrowserDownload(downloadUrl, filename);
 
     store.setComplete(id, fileSize);
 
-    const libraryEntry: LibraryEntry = {
-      id: crypto.randomUUID(),
-      videoId: item.videoId,
-      title: info.title,
-      channelName: info.channelName,
-      thumbnailUrl: info.thumbnailUrl,
-      duration: info.duration,
-      format: item.format,
-      quality: item.quality,
-      mergeQuality: item.mergeQuality ?? null,
-      mergeQualityLabel: item.mergeQualityLabel ?? null,
-      fileSize,
-      downloadedAt: Date.now(),
-    };
-    useLibraryStore.getState().addEntry(libraryEntry);
+    useLibraryStore.getState().updateEntry(id, { fileSize });
 
     processQueue();
   } catch (err) {

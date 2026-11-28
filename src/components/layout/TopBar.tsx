@@ -29,6 +29,7 @@ export function TopBar({ activeTab, onTabChange }: TopBarProps) {
           variant={activeTab === 'download' ? 'primary' : 'ghost'}
           size="sm"
           icon={<Download className="w-4 h-4" />}
+          aria-label="Download"
           onClick={() => onTabChange('download')}
         >
           <span className="hidden sm:inline">Download</span>
@@ -38,6 +39,7 @@ export function TopBar({ activeTab, onTabChange }: TopBarProps) {
           variant={activeTab === 'library' ? 'primary' : 'ghost'}
           size="sm"
           icon={<Library className="w-4 h-4" />}
+          aria-label="Library"
           onClick={() => onTabChange('library')}
         >
           <span className="hidden sm:inline">Library</span>
@@ -46,10 +48,13 @@ export function TopBar({ activeTab, onTabChange }: TopBarProps) {
         <div className="w-px h-5 bg-surface-700 mx-0.5 hidden sm:block" />
 
         <Button
-          variant="ghost"
+          variant={activeTab === 'settings' ? 'primary' : 'ghost'}
           size="sm"
           icon={<Settings className="w-4 h-4" />}
           title="Settings"
+          aria-label="Settings"
+          aria-current={activeTab === 'settings' ? 'page' : undefined}
+          onClick={() => onTabChange('settings')}
         />
       </div>
     </header>

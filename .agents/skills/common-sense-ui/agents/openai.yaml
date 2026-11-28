@@ -1,8 +1,0 @@
-interface:
-  display_name: "Common Sense UI"
-  short_description: "Practical UI quality and visual consistency gate"
-  brand_color: "#4F46E5"
-  default_prompt: "Apply $common-sense-ui while building or reviewing this interface. Preserve the existing design language, then perform a visual QA pass before declaring the UI complete."
-
-policy:
-  allow_implicit_invocation: true

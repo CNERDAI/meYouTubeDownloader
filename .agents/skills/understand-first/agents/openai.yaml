@@ -1,4 +1,0 @@
-interface:
-  display_name: "Understand First"
-  short_description: "Align on intent before planning or acting"
-  default_prompt: "Use $understand-first to explain how you understand my request, surface important assumptions and tradeoffs, and wait for confirmation before planning or acting."

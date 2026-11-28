@@ -1,5 +1,6 @@
+import type { TranscriptMode } from '../../types/details';
 import { useMemo, useState } from 'react';
-import { Download, X, Clock, User } from 'lucide-react';
+import { Download, FileText, X, Clock, User } from 'lucide-react';
 import { Button } from '../../components/ui/Button';
 import { useSettingsStore } from '../../state/settings-store';
 import { FORMAT_LABELS, QUALITY_LABELS } from '../../constants';
@@ -13,6 +14,7 @@ interface VideoPreviewProps {
     quality: DownloadQuality,
     mergeQuality?: string | null,
     mergeQualityLabel?: string | null,
+    transcriptMode?: TranscriptMode,
   ) => void;
   onDismiss: () => void;
 }
@@ -27,10 +29,13 @@ function pickDefaultMerge(options: VideoQualityOption[], dq: DownloadQuality): s
 }
 
 export function VideoPreview({ video, onDownload, onDismiss }: VideoPreviewProps) {
+  const includeDetails = useSettingsStore(s => s.includeDetails);
+  const setIncludeDetails = useSettingsStore(s => s.setIncludeDetails);
   const defaultFormat = useSettingsStore((s) => s.defaultFormat);
   const defaultQuality = useSettingsStore((s) => s.defaultQuality);
 
   const [format, setFormat] = useState<DownloadFormat>(defaultFormat);
+  const [transcriptMode, setTranscriptMode] = useState<TranscriptMode>('captions-first');
   const [quality, setQuality] = useState<DownloadQuality>(defaultQuality);
   /** User-picked merge tier; null = use default for current format/options. */
   const [pickedMerge, setPickedMerge] = useState<string | null>(null);
@@ -84,14 +89,14 @@ export function VideoPreview({ video, onDownload, onDismiss }: VideoPreviewProps
                 </span>
               </div>
             </div>
-            <button type="button" onClick={onDismiss} className="text-slate-500 hover:text-white shrink-0">
+            <button type="button" aria-label="Dismiss preview" onClick={onDismiss} className="text-slate-500 hover:text-white shrink-0">
               <X className="w-4 h-4" />
             </button>
           </div>
 
           <div>
-            <label className="text-[10px] uppercase tracking-wide text-slate-500 block mb-1.5">Format</label>
-            <select
+            <label htmlFor="download-format" className="text-[10px] uppercase tracking-wide text-slate-500 block mb-1.5">Get</label>
+            <select id="download-format"
               value={format}
               onChange={(e) => setFormat(e.target.value as DownloadFormat)}
               className="w-full bg-surface-800 border border-surface-700 rounded-lg px-2 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
@@ -128,10 +133,10 @@ export function VideoPreview({ video, onDownload, onDismiss }: VideoPreviewProps
 
           {(format === 'mp3' || format === 'm4a') && (
             <div>
-              <label className="text-[10px] uppercase tracking-wide text-slate-500 block mb-1.5">
+              <label htmlFor="download-audio-quality" className="text-[10px] uppercase tracking-wide text-slate-500 block mb-1.5">
                 Audio quality
               </label>
-              <select
+              <select id="download-audio-quality"
                 value={quality}
                 onChange={(e) => setQuality(e.target.value as DownloadQuality)}
                 className="w-full bg-surface-800 border border-surface-700 rounded-lg px-2 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
@@ -143,21 +148,34 @@ export function VideoPreview({ video, onDownload, onDismiss }: VideoPreviewProps
             </div>
           )}
 
+          {(format === 'details' || includeDetails) && <label className="block text-xs text-slate-300">Transcript source
+            <select value={transcriptMode} onChange={e => setTranscriptMode(e.target.value as TranscriptMode)} className="mt-1.5 w-full bg-surface-800 border border-surface-700 rounded-lg px-2 py-2 text-xs text-white focus:outline-none focus:border-brand-500">
+              <option value="captions-first">Captions first (faster)</option>
+              <option value="audio">Always transcribe audio</option>
+            </select>
+            <span className="block mt-1 text-slate-400">{transcriptMode === 'audio' ? 'Uses the full audio even if captions exist. Takes longer; speech recognition may contain errors.' : 'Uses YouTube captions, with audio fallback when needed.'}</span>
+          </label>}
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            {format !== 'details' ? <label className="flex-1 min-w-48 text-xs text-slate-300">
+              <span className="flex items-center gap-2"><input type="checkbox" checked={includeDetails} onChange={e => setIncludeDetails(e.target.checked)} className="accent-brand-500" />Pull all transcript details here</span>
+              <span className="block mt-1 text-slate-400">Save the description, video details, and full transcript. Choose the transcript source above.</span>
+            </label> : <p className="flex-1 text-xs text-slate-400">Collect description, metadata, and transcript without saving a media file to your computer.</p>}
           <Button
             variant="primary"
             size="md"
-            icon={<Download className="w-4 h-4" />}
+            icon={format === 'details' ? <FileText className="w-4 h-4" /> : <Download className="w-4 h-4" />}
             onClick={() => {
               if (format === 'mp4' || format === 'webm') {
-                onDownload(format, quality, mergeQuality, selectedMergeLabel);
+                onDownload(format, quality, mergeQuality, selectedMergeLabel, includeDetails ? transcriptMode : 'captions-first');
               } else {
-                onDownload(format, quality, null, null);
+                onDownload(format, quality, null, null, format === 'details' || includeDetails ? transcriptMode : 'captions-first');
               }
             }}
             className="self-end"
           >
-            Download
+            {format === 'details' ? 'Get details' : 'Download'}
           </Button>
+          </div>
         </div>
       </div>
     </div>

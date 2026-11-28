@@ -1,66 +1,195 @@
 # meYouTubeDownloader
 
-A desktop-focused YouTube downloader app with a React UI and local Node proxy.
+A simple web app for saving YouTube audio and video, plus the video details and transcript. Paste a link, pick a format, and download. Run it on your own computer or host it on your own server.
 
-## Try It
+**Try it:** [https://meyoutubedownloader.cnerd.ai/](https://meyoutubedownloader.cnerd.ai/)
 
-- Live app: [https://meyoutubedownloader.cnerd.ai/](https://meyoutubedownloader.cnerd.ai/)
+> Only download content you have the right to use. You are responsible for following YouTube's Terms of Service and copyright law.
 
 ## What it does
 
-- Fetches YouTube video metadata quickly from a pasted URL.
-- Downloads audio (`mp3`, `m4a`) and video (`mp4`, `webm`) via a local proxy.
-- Shows full lifecycle progress from queue start to final file save.
-- Supports concurrent job queueing and per-job status updates.
+- **Audio and video downloads:** MP3, M4A, MP4, and WebM with quality choices.
+- **Video details:** title, channel, description, and metadata.
+- **Transcripts:** pulled from YouTube captions first. If a video has no captions, the server can transcribe the audio with whisper.cpp.
+- **Details only mode:** get the description, metadata, and transcript without downloading the media file.
+- **Exports:** copy to clipboard or save as Text, Markdown, or JSON, with timestamps.
+- **Library:** past results are saved in your browser on your device.
+- **Queue with live progress:** see each job from start to finished file.
 
-## Stack
+## Quick start (your own computer)
 
-- Frontend: React + TypeScript + Vite
-- Backend/proxy: Node + Express + `ytdlp-nodejs`
-- Download engine: `yt-dlp` (+ `ffmpeg` for merge/post-process flows)
-
-## Local run
+You need [Node.js 22](https://nodejs.org/) or newer and [FFmpeg](https://ffmpeg.org/download.html).
 
 ```bash
+git clone https://github.com/CNERDAI/meYouTubeDownloader.git
+cd meYouTubeDownloader
 npm install
 npm run dev:full
 ```
 
-Useful scripts:
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000).
 
-- `npm run dev` - frontend only
-- `npm run server` - proxy only
-- `npm run dev:status` - runtime health/status
-- `npm run build` - production build + build version metadata
-- `npm run smoke:download -- BASE_URL [APP_VERSION]` - health + real-download smoke test
-- `npm run update:ytdlp` - refresh and verify the embedded `yt-dlp` binary
-- `npm run start:prod` - serve built app and API on `127.0.0.1:3000`
-- `npm run deploy` - staged Docker deployment with smoke tests and rollback
+On a home internet connection you usually do not need a proxy. On a hosted server you usually do. See the next section.
 
-## API overview
+## Proxy setup
 
-- `GET /api/health`
-- `GET /api/youtube/info/:videoId`
-- `POST /api/youtube/jobs`
-- `GET /api/youtube/jobs/:jobId/status`
-- `GET /api/youtube/jobs/:jobId/file`
+YouTube often blocks requests from data center IP addresses (VPS and cloud servers). The fix is to send the YouTube traffic through a proxy account.
 
-## Compatibility with meAudioEditor
+### 1. Get a proxy account
 
-`meYouTubeDownloader` works very well as a front-end content intake step for `meAudioEditor` workflows:
+This project is built and tested with Webshare:
 
-- Export `mp3` for direct edit/import in audio projects.
-- Export `m4a` when you want compact AAC input with good quality.
-- Use the metadata preview (title/channel/duration) to quickly identify source clips before import.
-- The queue and progress phases help batch multiple source clips before moving them into `meAudioEditor`.
+**[Get a Webshare proxy account](https://www.webshare.io/?referral_code=1k4676t93mma)**
 
-Recommended handoff path:
+*Disclosure: this is an affiliate link. If you sign up through it, the project owner may earn a commission at no extra cost to you. It helps support this project.*
 
-1. Download from `meYouTubeDownloader` as `mp3` or `m4a`.
-2. Import the file into `meAudioEditor`.
-3. Perform trim, cleanup, leveling, and final edit/export in `meAudioEditor`.
+Any provider that gives you a standard HTTP or SOCKS5 proxy URL will also work.
 
-## Notes
+### 2. Add it to your `.env` file
 
-- You are responsible for content rights and platform terms.
-- If the proxy reports health issues, check `ffmpeg`/`yt-dlp` availability via `GET /api/health`.
+```bash
+cp .env.example .env
+```
+
+Open `.env` and set your proxy URL:
+
+```bash
+YTDLP_PROXY=http://USERNAME:PASSWORD@HOST:PORT
+```
+
+For a Webshare rotating proxy it looks like this. Copy the exact username, password, host, and port from your Webshare dashboard:
+
+```bash
+YTDLP_PROXY=http://USERNAME-rotate:PASSWORD@p.webshare.io:80
+```
+
+### 3. Restart and check
+
+Restart the server, then open **Settings** in the app. The Proxy section shows whether a proxy is set. You can also check the API:
+
+```bash
+curl http://127.0.0.1:3000/api/health
+```
+
+Look for `"proxyConfigured": true`.
+
+Your proxy login stays on your server. It is passed to yt-dlp through the environment and is never written to logs or returned by the API. The `.env` file is ignored by git, so it will not be pushed to GitHub.
+
+## Host it yourself
+
+You need a server that can run Docker, such as a VPS (Hostinger VPS, DigitalOcean, and similar). Basic shared web hosting will not work because the app needs a long-running Node server, FFmpeg, and yt-dlp.
+
+### Option A: Docker (recommended)
+
+```bash
+git clone https://github.com/CNERDAI/meYouTubeDownloader.git
+cd meYouTubeDownloader
+cp .env.example .env        # add your YTDLP_PROXY
+npm ci
+npm run build               # creates dist/
+docker compose up -d --build
+```
+
+The app runs at `http://127.0.0.1:3000` on the server. The image includes FFmpeg, a fresh checksum-verified yt-dlp, and whisper.cpp with the `small` model for transcripts. The first build takes a while because it compiles whisper.cpp and downloads the model.
+
+To update later:
+
+```bash
+git pull
+npm ci && npm run build
+YTDLP_REFRESH_DATE=$(date -u +%Y-%m-%d) docker compose up -d --build
+```
+
+Setting `YTDLP_REFRESH_DATE` forces a new yt-dlp download. Do this when downloads start failing, since YouTube changes often.
+
+### Option B: Node without Docker
+
+```bash
+npm ci
+npm run build
+cp .env.example .env        # add your YTDLP_PROXY
+npm run start:prod
+```
+
+Install FFmpeg on the server first. Transcript fallback also needs [whisper.cpp](https://github.com/ggml-org/whisper.cpp). Set `WHISPER_BINARY` and `WHISPER_MODEL` in `.env`. Without them, captions-based transcripts still work.
+
+### Putting it on the internet
+
+The server listens on `127.0.0.1` only. To reach it from a domain name, put one of these in front of it:
+
+- A reverse proxy such as Caddy or Nginx with HTTPS
+- A Cloudflare Tunnel
+
+**Add a login in front of it.** The app has no user accounts. Anyone who can reach it can use your server and your proxy data. Cloudflare Access or basic auth on your reverse proxy both work.
+
+## Settings
+
+All settings are optional and go in `.env` or your server environment.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `YTDLP_PROXY` | none | Proxy URL for YouTube traffic |
+| `PORT` | `3000` (built), `3001` (dev) | Server port |
+| `LISTEN_HOST` | `127.0.0.1` | Address to listen on. The Docker image uses `0.0.0.0` |
+| `MAX_CONCURRENT_YTDLP_JOBS` | `2` | Downloads that run at the same time |
+| `READY_JOB_TTL_MS` | `900000` | How long finished files stay on the server (15 minutes) |
+| `YTDLP_BINARY` | auto | Path to a specific yt-dlp |
+| `FFMPEG_LOCATION` | auto | Folder that holds ffmpeg and ffprobe |
+| `WHISPER_BINARY` | `/usr/local/bin/whisper-cli` | whisper.cpp program for transcript fallback |
+| `WHISPER_MODEL` | `/opt/whisper/ggml-small.bin` | whisper.cpp model file |
+
+If you already set `HTTP_PROXY` and `HTTPS_PROXY` on your server, the app uses those when `YTDLP_PROXY` is empty.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `npm run dev:full` | Start the app and API for development |
+| `npm run build` | Build the production app into `dist/` |
+| `npm run start:prod` | Serve the built app and API on port 3000 |
+| `npm test` | Run the tests |
+| `npm run lint` | Check code style |
+| `npm run update:ytdlp` | Refresh and verify the bundled yt-dlp |
+| `npm run smoke:download -- http://127.0.0.1:3000` | Run a real download check against a running server |
+
+The `npm run deploy` commands call the owner's private server scripts, which are not part of this repository. Use the Docker steps above instead.
+
+## API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/api/health` | Server status, versions, proxy and transcript readiness |
+| GET | `/api/youtube/info/:videoId` | Video metadata |
+| POST | `/api/youtube/jobs` | Start a download or details job |
+| GET | `/api/youtube/jobs/:jobId/status` | Job progress |
+| GET | `/api/youtube/jobs/:jobId/file` | Download the finished file |
+| GET | `/api/youtube/jobs/:jobId/details` | Description, metadata, and transcript |
+| POST | `/api/youtube/jobs/:jobId/details/retry` | Retry details collection |
+| POST | `/api/youtube/jobs/:jobId/complete` | Tell the server the file was received so it can clean up |
+
+## Troubleshooting
+
+| Problem | What to try |
+| --- | --- |
+| "Sign in to confirm you're not a bot" or HTTP 429 | Set `YTDLP_PROXY`. If it is already set, wait a minute and retry. YouTube limits some requests even through a proxy. |
+| Downloads worked, then stopped | Rebuild with a new `YTDLP_REFRESH_DATE`, or run `npm run update:ytdlp`. |
+| Proxy shows "not set" | Check that `.env` is in the project folder and restart the server. With Docker, run `docker compose up -d` again. |
+| No transcript | The video may have no captions. Check that `transcription.ready` is `true` in `/api/health` for audio fallback. |
+| "YouTube proxy server is not running" | Start the API with `npm run dev:full` or `npm run start:prod`. |
+
+## How it is built
+
+- Frontend: React, TypeScript, Vite, Tailwind CSS
+- Server: Node.js and Express (`server/youtube-proxy.js`)
+- Download engine: [yt-dlp](https://github.com/yt-dlp/yt-dlp) and FFmpeg
+- Transcript fallback: [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+
+## Works with meAudioEditor
+
+Download as MP3 or M4A here, then import the file into meAudioEditor to trim, clean up, and export.
+
+## License
+
+[MIT](LICENSE). Built by Michael Kintner, CNERD, Inc.
+
+This project is not affiliated with or endorsed by YouTube or Google.

@@ -1,4 +1,9 @@
+import type { TranscriptMode } from './types/details';
 import { useState, useCallback, useEffect } from 'react';
+import { SettingsPanel } from './features/settings/SettingsPanel';
+import { RecentDetails } from './features/details/VideoDetailsPanel';
+import { useSettingsStore } from './state/settings-store';
+import { initializeLibrary, useLibraryStore } from './state/library-store';
 import { TopBar } from './components/layout/TopBar';
 import { UrlInput } from './features/search/UrlInput';
 import { VideoPreview } from './features/search/VideoPreview';
@@ -27,7 +32,13 @@ export default function App() {
   const [previewVideo, setPreviewVideo] = useState<VideoInfo | null>(null);
   const [displayVersion, setDisplayVersion] = useState(() => readVersionFromIndexHtml());
 
+  useEffect(() => { void initializeLibrary(); }, []);
+  const latestDownloadId = useDownloadStore((s) => s.latestDownloadId);
+  const hasCurrentDetails = useLibraryStore(s => s.entries.some(e => e.id === latestDownloadId && e.includeDetails));
   const downloads = useDownloadStore((s) => s.downloads);
+  const visibleDownloads = downloads.filter(d =>
+    d.id === latestDownloadId || (d.status !== 'complete' && d.status !== 'error'),
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -51,12 +62,13 @@ export default function App() {
       quality: DownloadQuality,
       mergeQuality?: string | null,
       mergeQualityLabel?: string | null,
+      transcriptMode: TranscriptMode = 'captions-first',
     ) => {
       if (!previewVideo) return;
 
       try {
         const url = `https://www.youtube.com/watch?v=${previewVideo.videoId}`;
-        await enqueueDownload(url, format, quality, mergeQuality, mergeQualityLabel);
+        await enqueueDownload(url, format, quality, mergeQuality, mergeQualityLabel, useSettingsStore.getState().includeDetails, previewVideo, transcriptMode);
         setPreviewVideo(null);
       } catch (err) {
         console.error('Enqueue failed:', err);
@@ -87,14 +99,16 @@ export default function App() {
                   onDismiss={handleDismissPreview}
                 />
               </div>
-            ) : downloads.length === 0 ? (
+            ) : visibleDownloads.length === 0 && !hasCurrentDetails ? (
               <EmptyState />
             ) : null}
 
-            <DownloadQueue />
+            <DownloadQueue downloads={visibleDownloads} />
+            <RecentDetails downloadId={latestDownloadId} />
           </>
         )}
 
+        {activeTab === 'settings' && <SettingsPanel />}
         {activeTab === 'library' && <LibraryView />}
       </main>
 

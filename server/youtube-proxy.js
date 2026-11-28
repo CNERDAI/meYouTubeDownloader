@@ -1,3 +1,5 @@
+import { youtubeGate, createMetadataCache, upstreamError, downloadWithCertificateFallback } from './lib/youtube-reliability.js';
+import { enrich, metadata, whisperHealth, transcriptionQueue } from './lib/details.js';
 import express from 'express';
 import cors from 'cors';
 import { YtDlp, helpers } from 'ytdlp-nodejs';
@@ -10,6 +12,37 @@ import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+// Optional .env in the project root (ignored by git). Real environment variables win.
+try {
+  const envFile = join(__dirname, '..', '.env');
+  if (existsSync(envFile) && typeof process.loadEnvFile === 'function') process.loadEnvFile(envFile);
+} catch (e) {
+  console.warn('[yt-proxy] Could not read .env:', e?.code || 'parse error');
+}
+
+/**
+ * Outbound proxy for yt-dlp. Set YTDLP_PROXY to a full proxy URL, for example
+ * http://USERNAME:PASSWORD@p.webshare.io:80 (see .env.example). yt-dlp reads the
+ * standard proxy variables, so the value is passed to it through the environment
+ * and never appears in process arguments, logs, or API responses.
+ * An existing HTTP_PROXY / HTTPS_PROXY is left alone when YTDLP_PROXY is not set.
+ */
+function applyOutboundProxy() {
+  const raw = process.env.YTDLP_PROXY?.trim();
+  if (raw) {
+    let ok = false;
+    try { ok = /^(https?|socks4a?|socks5h?):$/u.test(new URL(raw).protocol); } catch { /* invalid */ }
+    if (!ok) {
+      console.error('[yt-proxy] YTDLP_PROXY is not a valid proxy URL (expected http://user:pass@host:port). Proxy NOT applied.');
+      return false;
+    }
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) process.env[key] = raw;
+    return true;
+  }
+  return Boolean(process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy);
+}
+const PROXY_CONFIGURED = applyOutboundProxy();
 const DIST_DIR = join(__dirname, '..', 'dist');
 
 /**
@@ -47,6 +80,10 @@ const FFMPEG_BIN = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
 const FFPROBE_BIN = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
 const STDERR_CAP = 20000;
 const ERROR_TAIL_CAP = 12000;
+const READY_JOB_TTL_MS = Math.max(
+  60_000,
+  parseInt(process.env.READY_JOB_TTL_MS || String(15 * 60_000), 10),
+);
 
 /** Max simultaneous yt-dlp downloads on this server (queue the rest). */
 const MAX_CONCURRENT_YTDLP_JOBS = Math.max(1, parseInt(process.env.MAX_CONCURRENT_YTDLP_JOBS || '2', 10));
@@ -170,7 +207,10 @@ function spawnEnvForYtDlp() {
  * @param {string} url
  * @param {{ value: string }} stderrAcc
  */
-async function fetchYoutubeDumpJson(url, stderrAcc) {
+const cachedYoutubeInfo = createMetadataCache(url => youtubeGate(() => extractYoutubeDumpJson(url)));
+async function fetchYoutubeDumpJson(url) { return cachedYoutubeInfo(url); }
+async function extractYoutubeDumpJson(url) {
+  const stderrAcc = { value: '' };
   const bin = resolveYtdlpBinaryPath();
   if (!bin) {
     throw new Error(
@@ -180,7 +220,7 @@ async function fetchYoutubeDumpJson(url, stderrAcc) {
 
   const args = [
     '-J',
-    '--no-playlist',
+    '--no-playlist', '--socket-timeout', '20', '--retries', '1', '--extractor-retries', '1', '--sleep-requests', '0.75', '--retry-sleep', 'http:5',
     ...ytdlpRequiredJsRuntimesCliArgs(),
     ...ytdlpOptionalForceIpv4Args(),
   ];
@@ -202,6 +242,7 @@ async function fetchYoutubeDumpJson(url, stderrAcc) {
 
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { env: spawnEnvForYtDlp() });
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(upstreamError('timeout')); }, 90000);
     let stdout = '';
     let stdoutTail = '';
     child.stdout?.on('data', (d) => {
@@ -214,6 +255,7 @@ async function fetchYoutubeDumpJson(url, stderrAcc) {
       stderrAcc.value = appendCap(stderrAcc.value + chunk, STDERR_CAP);
     });
     child.on('error', (e) => {
+      clearTimeout(timer);
       reject(
         new Error(
           `Could not start yt-dlp (${e.code || e.message}). If the project lives on an external volume, move it to your home folder or set YTDLP_BINARY to a local yt-dlp binary.`,
@@ -221,6 +263,7 @@ async function fetchYoutubeDumpJson(url, stderrAcc) {
       );
     });
     child.on('close', (code) => {
+      clearTimeout(timer);
       if (code !== 0 && code !== null) {
         const stdoutHint = stripAnsi(stdoutTail).replace(/\s+/gu, ' ').trim();
         const hint =
@@ -228,7 +271,7 @@ async function fetchYoutubeDumpJson(url, stderrAcc) {
           (stdoutHint.length > 0 ? appendCap(stdoutHint, 900) : '') ||
           stripAnsi(stderrAcc.value).replace(/\s+/gu, ' ').trim().slice(-900) ||
           '(no stderr captured; try YTDLP_BINARY or run: yt-dlp -J --no-playlist "YOUR_URL")';
-        reject(new Error(`yt-dlp failed (exit ${code}): ${hint}`));
+        reject(upstreamError(hint));
         return;
       }
       const out = stdout.trim();
@@ -532,6 +575,7 @@ app.use(express.json());
  * @property {string | null} filePath
  * @property {string | null} title
  * @property {string | null} dispositionName
+ * @property {number} fileSize
  * @property {boolean} progressIndeterminate
  * @property {string} videoId
  * @property {string} format
@@ -541,6 +585,27 @@ app.use(express.json());
 
 /** @type {Map<string, JobRecord>} */
 const jobs = new Map();
+// Reuse a just-found video's metadata for fast Details only collection.
+
+
+async function removeJob(jobId) {
+  const job = jobs.get(jobId);
+  if (!job) return;
+  if (job.enriching || job.transfers > 0) { job.cleanupRequested = true; return; }
+  jobs.delete(jobId);
+  const files = await readdir(tmpdir()).catch(() => []);
+  for (const name of files) { if (name.startsWith(`meytdl-${jobId}.` ) || name.startsWith(`meytdl-${jobId}-`)) await unlink(join(tmpdir(), name)).catch(() => {}); }
+  if (job.filePath) await unlink(job.filePath).catch(() => {});
+}
+
+function scheduleReadyJobCleanup(jobId) {
+  clearTimeout(jobs.get(jobId)?.cleanupTimer);
+  const timer = setTimeout(() => {
+    removeJob(jobId).catch(() => {});
+  }, READY_JOB_TTL_MS);
+  if (jobs.has(jobId)) jobs.get(jobId).cleanupTimer = timer;
+  timer.unref?.();
+}
 
 /** FIFO of job ids waiting for a yt-dlp slot. */
 const jobWaitQueue = [];
@@ -682,7 +747,8 @@ app.get('/api/youtube/info/:videoId', async (req, res) => {
     } catch {
       errorPayload = emsg;
     }
-    if (!res.headersSent) res.status(500).json({ error: errorPayload });
+    if (err.retryAfter) res.setHeader('Retry-After', String(err.retryAfter));
+    if (!res.headersSent) res.status(err.status || 500).json({ error: errorPayload });
   }
 });
 
@@ -739,7 +805,7 @@ function buildDownloadOpts(format, audioQuality, mergeQuality, outBase) {
     downloadOpts.audioFormat = 'mp3';
   }
 
-  const extraCli = [...ytdlpJsRuntimesCliArgs(), ...ytdlpOptionalForceIpv4Args()];
+  const extraCli = ['--socket-timeout','20','--sleep-requests','0.75','--retry-sleep','http:5',...ytdlpJsRuntimesCliArgs(), ...ytdlpOptionalForceIpv4Args()];
   if (extraCli.length > 0) {
     downloadOpts.additionalOptions = extraCli;
   }
@@ -861,7 +927,7 @@ async function runDownloadJob(jobId) {
   if (!job) return;
 
   const { videoId, format, audioQuality, mergeQuality } = job;
-  const outBase = join(tmpdir(), `meytdl-${jobId.slice(0, 8)}`);
+  const jobPrefix = `meytdl-${jobId}`;
   const url = `https://www.youtube.com/watch?v=${videoId}`;
 
   const stderrAcc = { value: '' };
@@ -885,6 +951,17 @@ async function runDownloadJob(jobId) {
     job.progressIndeterminate = false;
 
     const info = await fetchYoutubeDumpJson(url, stderrAcc);
+    job.info = info;
+    if (job.includeDetails) { job.details = { stage: 'waiting-for-media', metadata: metadata(info, job), transcript: null, error: null }; job.detailsRevision++; }
+    if (format === 'details') {
+      job.progressIndeterminate = true;
+      await startEnrichment(jobId);
+      job.status = job.details.stage === 'error' ? 'error' : 'ready';
+      job.error = job.details.error;
+      job.progressIndeterminate = false;
+      job.pct = job.status === 'ready' ? 100 : 0;
+      return;
+    }
     const title = (info.title || videoId).replace(/[^a-zA-Z0-9 _-]/g, '').trim();
 
     let effectiveMerge = mergeQuality;
@@ -895,15 +972,33 @@ async function runDownloadJob(jobId) {
       }
     }
 
-    const downloadOpts = buildDownloadOpts(format, audioQuality, effectiveMerge, outBase);
-    const dl = ytdlp.download(url, downloadOpts);
-    dl.on('progress', (p) => applyParsedProgress(jobId, p));
-    dl.on('stderr', (data) => feedProgressLines(data, true));
-    dl.on('stdout', (data) => feedProgressLines(data, false));
-
-    await dl.run();
-
-    const prefix = `meytdl-${jobId.slice(0, 8)}`;
+    // Metadata diagnostics should not trigger a retry of the media request.
+    stderrAcc.value = '';
+    const prefix = await downloadWithCertificateFallback({
+      format,
+      mergeQuality,
+      effectiveMerge,
+      lastErrorLine: () => extractLastYtDlpErrorLine(stderrAcc.value),
+      attempt: async (alternateFormat) => {
+        // A separate basename prevents resuming a partial file from the original stream.
+        const attemptPrefix = alternateFormat ? `${jobPrefix}-h264` : jobPrefix;
+        const opts = buildDownloadOpts(format, audioQuality, effectiveMerge, join(tmpdir(), attemptPrefix));
+        if (alternateFormat) {
+          console.info('[yt-proxy] Retrying 1080p MP4 after certificate verification failure using HTTPS H.264');
+          opts.format = alternateFormat;
+          job.pct = 0;
+          job.progressIndeterminate = true;
+          stderrAcc.value = '';
+          lineCarry = '';
+        }
+        const dl = ytdlp.download(url, opts);
+        dl.on('progress', (p) => applyParsedProgress(jobId, p));
+        dl.on('stderr', (data) => feedProgressLines(data, true));
+        dl.on('stdout', (data) => feedProgressLines(data, false));
+        await dl.run();
+        return attemptPrefix;
+      },
+    });
     const wantExt = expectedExtForJobFormat(format);
     const picked = await pickNewestJobOutput(prefix, wantExt);
     if (!picked) {
@@ -917,8 +1012,8 @@ async function runDownloadJob(jobId) {
 
     const finalPath = picked.path;
     const match = picked.name;
-    const data = await readFile(finalPath);
-    if (data.length < 1000) throw new Error('Downloaded file is too small');
+    const fileStat = await stat(finalPath);
+    if (fileStat.size < 1000) throw new Error('Downloaded file is too small');
 
     const ext = (match.split('.').pop() || format).toLowerCase();
 
@@ -938,9 +1033,13 @@ async function runDownloadJob(jobId) {
     job.filePath = finalPath;
     job.title = title;
     job.dispositionName = `${title}.${ext}`;
+    job.fileSize = fileStat.size;
     job.pct = 100;
     job.progressIndeterminate = false;
     job.status = 'ready';
+    if (job.details.metadata) job.details.metadata.fileSize = job.fileSize;
+    if (job.includeDetails) startEnrichment(jobId);
+    else scheduleReadyJobCleanup(jobId);
   } catch (err) {
     console.error('Download error:', err.message);
     job.status = 'error';
@@ -948,22 +1047,70 @@ async function runDownloadJob(jobId) {
     job.pct = 0;
     job.progressIndeterminate = false;
 
+    if (job.includeDetails) { job.details.stage = 'error'; job.details.error = format === 'details' ? 'Could not retrieve video information; collected metadata is retained.' : 'Media download failed; collected metadata is retained.'; job.detailsRevision++; }
+    scheduleReadyJobCleanup(jobId);
     const dir = tmpdir();
-    const errPrefix = `meytdl-${jobId.slice(0, 8)}`;
     const files = await readdir(dir).catch(() => []);
     for (const f of files) {
-      if (f.startsWith(errPrefix)) unlink(join(dir, f)).catch(() => {});
+      if (f.startsWith(jobPrefix)) unlink(join(dir, f)).catch(() => {});
     }
   }
 }
 
+function startEnrichment(jobId) {
+  const job = jobs.get(jobId);
+  if (!job || job.enriching) return;
+  clearTimeout(job.cleanupTimer);
+  job.enriching = true;
+  const args = [...ytdlpRequiredJsRuntimesCliArgs(), ...ytdlpOptionalForceIpv4Args()];
+  const ext = getYoutubeExtractorArgs();
+  if (ext) for (const [key, parts] of Object.entries(ext)) args.push('--extractor-args', `${key}:${parts.join(' ')}`);
+  const jr = resolveJsRuntimeOption();
+  if (jr) args.push('--js-runtime', jr);
+  const prefix = `meytdl-${jobId}`;
+  return enrich(job, job.info, { prepareAudio: job.format === 'details' ? async () => {
+    const base = join(tmpdir(), `${prefix}-source`);
+    await youtubeGate(() => ytdlp.download(`https://www.youtube.com/watch?v=${job.videoId}`, buildDownloadOpts('m4a', 'low', 'highest', base)).run());
+    const output = await pickNewestJobOutput(`${prefix}-source`, 'm4a');
+    if (!output) throw new Error('Could not retrieve temporary audio. Metadata is retained; retry the transcript.');
+    return output.path;
+  } : undefined, binary: resolveYtdlpBinaryPath(), args, env: spawnEnvForYtDlp(), base: join(tmpdir(), prefix), prefix, dir: tmpdir(), ffmpeg: verifiedFfmpegDir ? join(verifiedFfmpegDir, FFMPEG_BIN) : FFMPEG_BIN, ffprobe: verifiedFfmpegDir ? join(verifiedFfmpegDir, FFPROBE_BIN) : FFPROBE_BIN })
+    .catch(error => { job.details.stage = 'error'; job.details.error = error.message; job.detailsRevision++; })
+    .finally(async () => {
+      if (job.format === 'details') {
+        const files = await readdir(tmpdir()).catch(() => []);
+        for (const name of files) if (name.startsWith(`${prefix}.`) || name.startsWith(`${prefix}-`)) await unlink(join(tmpdir(), name)).catch(() => {});
+      }
+      job.enriching = false; scheduleReadyJobCleanup(jobId);
+    });
+}
+
+app.get('/api/youtube/jobs/:jobId/details', (req, res) => {
+  const job = jobs.get(req.params.jobId);
+  if (!job) return res.status(404).json({ error: 'Job expired or server restarted. Download again to retry.' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ...job.details, revision: job.detailsRevision });
+});
+app.post('/api/youtube/jobs/:jobId/details/retry', (req, res) => {
+  const job = jobs.get(req.params.jobId);
+  if (!job) return res.status(410).json({ error: 'Job expired. Download again to retry transcription.' });
+  if (!job.info) return res.status(409).json({ error: 'Video information is unavailable. Find the video and get details again.' });
+  if (!job.includeDetails || (job.format !== 'details' && (!job.filePath || !existsSync(job.filePath)))) return res.status(409).json({ error: 'Retained media is unavailable. Download again to retry.' });
+  if (job.details.stage === 'error') startEnrichment(req.params.jobId);
+  res.json({ ok: true });
+});
+
 app.post('/api/youtube/jobs', (req, res) => {
   const { videoId: rawId, format = 'mp3', quality: audioQuality = 'best', mergeQuality: rawMerge } = req.body || {};
+  if (req.body?.includeDetails !== undefined && typeof req.body.includeDetails !== 'boolean') return res.status(400).json({ error: 'includeDetails must be a boolean' });
+  const transcriptMode = req.body?.transcriptMode ?? 'captions-first';
+  if (!['captions-first','audio'].includes(transcriptMode)) return res.status(400).json({ error: 'Unsupported transcript source' });
   const videoId = normalizeVideoId(rawId);
   if (!videoId) {
     return res.status(400).json({ error: 'videoId is required (11-character id or YouTube / Shorts URL)' });
   }
-  if (!ffmpegHealth.ok) {
+  if (!['mp3', 'm4a', 'mp4', 'webm', 'details'].includes(format)) return res.status(400).json({ error: 'Unsupported format' });
+  if (format !== 'details' && !ffmpegHealth.ok) {
     return res.status(503).json({
       error: `FFmpeg is not available for this server (${ffmpegHealth.detail}). Install ffmpeg (e.g. brew install ffmpeg) or ensure the app can download bundled FFmpeg on first start.`,
     });
@@ -977,11 +1124,18 @@ app.post('/api/youtube/jobs', (req, res) => {
   const jobId = randomUUID();
   jobs.set(jobId, {
     status: 'queued',
+    includeDetails: format === 'details' || req.body?.includeDetails === true || transcriptMode === 'audio',
+    transcriptMode,
+    details: { stage: format === 'details' || req.body?.includeDetails === true || transcriptMode === 'audio' ? 'queued' : 'not-requested', metadata: null, transcript: null, error: null },
+    detailsRevision: 0,
+    transfers: 0,
+    enriching: false,
     pct: 0,
     error: null,
     filePath: null,
     title: null,
     dispositionName: null,
+    fileSize: 0,
     progressIndeterminate: false,
     videoId,
     format,
@@ -1001,6 +1155,8 @@ app.get('/api/youtube/jobs/:jobId/status', (req, res) => {
   }
   const queuePosition = job.status === 'queued' ? jobQueuePosition(req.params.jobId) : 0;
   res.json({
+    detailsStage: job.details.stage,
+    detailsRevision: job.detailsRevision,
     pct: job.pct,
     status: job.status,
     error: job.error,
@@ -1009,53 +1165,55 @@ app.get('/api/youtube/jobs/:jobId/status', (req, res) => {
     queueLength: jobWaitQueue.length,
     activeJobs: activeYtdlpJobs,
     maxConcurrentJobs: MAX_CONCURRENT_YTDLP_JOBS,
+    fileSize: job.fileSize,
+    filename: job.dispositionName,
   });
 });
 
-app.get('/api/youtube/jobs/:jobId/file', async (req, res) => {
+app.get('/api/youtube/jobs/:jobId/file', (req, res) => {
   const { jobId } = req.params;
   const job = jobs.get(jobId);
   if (!job || job.status !== 'ready' || !job.filePath) {
     return res.status(404).json({ error: 'File not ready or already downloaded' });
   }
 
-  try {
-    const data = await readFile(job.filePath);
-    const name = job.dispositionName || 'download.bin';
-    const ext = name.split('.').pop()?.toLowerCase() || 'bin';
-    const mimeMap = {
-      mp3: 'audio/mpeg',
-      m4a: 'audio/mp4',
-      mp4: 'video/mp4',
-      webm: 'video/webm',
-      mkv: 'video/x-matroska',
-      opus: 'audio/opus',
-      ogg: 'audio/ogg',
-    };
-
-    res.setHeader('Content-Type', mimeMap[ext] || 'application/octet-stream');
-    res.setHeader('Content-Length', data.length);
-    res.setHeader('Content-Disposition', `attachment; filename="${name.replace(/"/g, '')}"`);
-    res.send(data);
-
-    unlink(job.filePath).catch(() => {});
-    jobs.delete(jobId);
-  } catch (err) {
+  const name = (job.dispositionName || 'download.bin').replace(/"/g, '');
+  job.transfers++;
+  let released = false;
+  const release = () => { if (released) return; released = true; job.transfers--; if (job.cleanupRequested) removeJob(jobId).catch(() => {}); };
+  res.on('close', release);
+  res.download(job.filePath, name, (err) => {
+    release();
+    if (!err) return;
     console.error('File send error:', err.message);
     if (!res.headersSent) res.status(500).json({ error: err.message });
+  });
+});
+
+app.post('/api/youtube/jobs/:jobId/complete', async (req, res) => {
+  const job = jobs.get(req.params.jobId);
+  if (!job) return res.status(204).end();
+  if (job.status !== 'ready') {
+    return res.status(409).json({ error: 'File is not ready' });
   }
+  await removeJob(req.params.jobId);
+  res.json({ ok: true });
 });
 
 app.get('/api/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.json({
     status: 'ok',
+    transcription: { ...whisperHealth(), ...transcriptionQueue() },
+    activeJobs: activeYtdlpJobs,
+    queuedJobs: jobWaitQueue.length,
     appVersion: readAppVersionFromDisk(),
     ffmpegOk: ffmpegHealth.ok,
     ffmpegDir: ffmpegHealth.dir,
     ffmpegDetail: ffmpegHealth.detail,
     ytdlpBinary: resolveYtdlpBinaryPath() ?? null,
     ytdlpVersion: ytdlpVersionLine || null,
+    proxyConfigured: PROXY_CONFIGURED,
   });
 });
 
@@ -1084,6 +1242,7 @@ async function main() {
   await ensureFfmpegAndCreateYtDlp();
   app.listen(PORT, LISTEN_HOST, () => {
     console.log(`[yt-proxy] App version ${readAppVersionFromDisk()}`);
+    console.log(`[yt-proxy] Outbound proxy: ${PROXY_CONFIGURED ? 'configured' : 'not set (direct connection)'}`);
     console.log(`YouTube proxy running at http://${LISTEN_HOST}:${PORT}${IS_PROD ? ' (production)' : ''}`);
     if (IS_PROD) console.log(`[yt-proxy] Serving static files from ${DIST_DIR}`);
     console.log(

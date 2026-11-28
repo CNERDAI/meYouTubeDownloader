@@ -3,6 +3,7 @@ import type { DownloadItem, DownloadFormat, DownloadQuality, DownloadStatus } fr
 
 interface DownloadState {
   downloads: DownloadItem[];
+  latestDownloadId: string | null;
 
   addDownload: (item: Omit<DownloadItem, 'id' | 'status' | 'progress' | 'progressPct' | 'progressIndeterminate' | 'error' | 'addedAt' | 'completedAt' | 'fileSize'>) => string;
   removeDownload: (id: string) => void;
@@ -21,6 +22,7 @@ interface DownloadState {
 
 export const useDownloadStore = create<DownloadState>((set, get) => ({
   downloads: [],
+  latestDownloadId: null,
 
   addDownload: (item) => {
     const id = crypto.randomUUID();
@@ -38,7 +40,7 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
       completedAt: null,
       fileSize: null,
     };
-    set((s) => ({ downloads: [download, ...s.downloads] }));
+    set((s) => ({ downloads: [download, ...s.downloads], latestDownloadId: id }));
     return id;
   },
 
@@ -86,7 +88,7 @@ export const useDownloadStore = create<DownloadState>((set, get) => ({
           ? {
               ...d,
               status: 'complete' as const,
-              progress: 'Complete',
+              progress: d.format === 'details' ? 'Details collected' : 'Download started',
               progressPct: 100,
               fileSize,
               completedAt: Date.now(),

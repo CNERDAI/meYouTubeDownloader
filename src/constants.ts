@@ -15,11 +15,19 @@ export function readVersionFromIndexHtml(): string {
 /** Same-origin in both dev (Vite proxy) and production (Express serves everything). */
 export const PROXY_BASE = '';
 
+/**
+ * Referral link shown in Settings and the README for people who need a proxy
+ * account to self-host. This is an affiliate link: the project owner may earn
+ * a commission when someone signs up through it.
+ */
+export const PROXY_SIGNUP_URL = 'https://www.webshare.io/?referral_code=1k4676t93mma';
+
 export const FORMAT_LABELS: Record<string, string> = {
   mp3: 'MP3 (Audio)',
   m4a: 'M4A (Audio)',
   mp4: 'MP4 (Video)',
   webm: 'WebM (Video)',
+  details: 'Details only',
 };
 
 export const QUALITY_LABELS: Record<string, string> = {

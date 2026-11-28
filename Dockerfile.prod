@@ -3,12 +3,21 @@
 #     --build-arg YTDLP_REFRESH_DATE="$(date -u +%Y-%m-%d)" \
 #     -t meyoutubedownloader:local .
 # Requires `npm run build` first (dist/ present).
+FROM debian:bookworm-slim AS whisper-build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl cmake g++ make && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN curl -fsSL https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz | tar xz --strip-components=1 \
+  && cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF \
+  && cmake --build build --target whisper-cli -j2
+RUN mkdir /models && curl -fSL --retry 3 https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin -o /models/ggml-small.bin \
+  && echo '1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b  /models/ggml-small.bin' | sha256sum -c -
 FROM node:22-bookworm-slim
+COPY --from=whisper-build /build/build/bin/whisper-cli /usr/local/bin/whisper-cli
+COPY --from=whisper-build /models /opt/whisper
 
-ARG YTDLP_REFRESH_DATE=manual
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ffmpeg ca-certificates python3 \
+  && apt-get install -y --no-install-recommends ffmpeg ca-certificates python3 libgomp1 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
@@ -18,6 +27,7 @@ RUN npm ci --omit=dev
 
 # This build arg deliberately invalidates only the yt-dlp refresh layer. The
 # updater verifies the release checksum and rejects binaries older than 90 days.
+ARG YTDLP_REFRESH_DATE=manual
 COPY scripts/update-ytdlp.mjs ./scripts/update-ytdlp.mjs
 RUN echo "Refreshing yt-dlp for ${YTDLP_REFRESH_DATE}" \
   && node scripts/update-ytdlp.mjs
