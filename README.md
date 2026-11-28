@@ -5,14 +5,31 @@
 [![Docker ready](https://img.shields.io/badge/Docker-ready-2496ED.svg)](#host-it-yourself)
 [![Live demo](https://img.shields.io/badge/Live-demo-e11d48.svg)](https://meyoutubedownloader.cnerd.ai/)
 
-A simple web app for saving YouTube audio and video, plus the video details and transcript. Paste a link, pick a format, and download. Run it on your own computer or host it on your own server.
+**A powerful tool to preserve videos before YouTube takes them down.**
+
+Save the audio or video, plus the full description, details, and transcript, in one step. It is a great way to review creator content, study it closely, and really understand what was said. It is also a power tool for learning and for building training material for AI.
+
+Paste a link, pick a format, and download. Run it on your own computer or host it on your own server.
 
 **Try it:** [https://meyoutubedownloader.cnerd.ai/](https://meyoutubedownloader.cnerd.ai/)
 
 > Only download content you have the right to use. You are responsible for following YouTube's Terms of Service and copyright law.
 
+## Screenshots
+
+**Pick your format, quality, and transcript source**
+
+![Download options: format, audio quality, and transcript source](docs/images/download-options.jpg)
+
+**Get the video, description, details, and full transcript**
+
+![Finished download with copy and save buttons and the transcript](docs/images/details-transcript.jpg)
+
+*Screenshot credit: the video shown is "Hermes Agent, but 100% uncensored... it's insane" by [David Ondrej](https://www.youtube.com/@DavidOndrej) on YouTube. The video, thumbnail, and transcript belong to the creator and are shown only to demonstrate the app.*
+
 ## Contents
 
+- [Screenshots](#screenshots)
 - [What it does](#what-it-does)
 - [Quick start](#quick-start-your-own-computer)
 - [Proxy setup](#proxy-setup)
