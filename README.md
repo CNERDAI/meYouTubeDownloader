@@ -7,6 +7,8 @@
 
 **A powerful tool to preserve videos before YouTube takes them down.**
 
+Some videos do not stay up. Keep your own copy of sensitive videos that YouTube might remove because they tell too much of the story.
+
 Save the audio or video, plus the full description, details, and transcript, in one step. It is a great way to review creator content, study it closely, and really understand what was said. It is also a power tool for learning and for building training material for AI.
 
 Paste a link, pick a format, and download. Run it on your own computer or host it on your own server.
