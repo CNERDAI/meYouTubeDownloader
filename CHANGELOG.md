@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.10
+
+- Added LinkedIn Downloader to the upper-left app switcher.
+
 ## 1.2.9
 
 - Added an upper-left switcher between the YouTube and Facebook downloaders.
