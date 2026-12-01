@@ -56,3 +56,7 @@
 ## 1.2.6
 - [x] Focus the Download page on the newest job and leave older saved results in Library.
 - [x] Deploy and verify the transition with two videos on the live site.
+
+## 1.2.9
+
+- [x] Add the switcher between the public YouTube and Facebook apps and verify existing YouTube Library entries.
