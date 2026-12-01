@@ -60,3 +60,7 @@
 ## 1.2.9
 
 - [x] Add the switcher between the public YouTube and Facebook apps and verify existing YouTube Library entries.
+
+## Downloader shortcuts
+
+- [x] Add direct toolbar shortcuts for all four downloaders.
