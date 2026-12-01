@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.9
+
+- Added an upper-left switcher between the YouTube and Facebook downloaders.
+
 ## Unreleased
 - AI documentation scaffold added.
 

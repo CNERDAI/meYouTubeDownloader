@@ -36,6 +36,13 @@ export default function App() {
   const latestDownloadId = useDownloadStore((s) => s.latestDownloadId);
   const hasCurrentDetails = useLibraryStore(s => s.entries.some(e => e.id === latestDownloadId && e.includeDetails));
   const downloads = useDownloadStore((s) => s.downloads);
+  const isCollectingDetails = useLibraryStore(s => s.entries.some(entry =>
+    entry.includeDetails && entry.jobId &&
+    !['complete', 'error', 'interrupted', 'not-requested'].includes(entry.details?.stage || ''),
+  ));
+  const hasPendingWork = isCollectingDetails || downloads.some(item =>
+    item.status === 'queued' || item.status === 'fetching-info' || item.status === 'downloading',
+  );
   const visibleDownloads = downloads.filter(d =>
     d.id === latestDownloadId || (d.status !== 'complete' && d.status !== 'error'),
   );
@@ -83,7 +90,7 @@ export default function App() {
 
   return (
     <div className="flex flex-col h-full bg-surface-950">
-      <TopBar activeTab={activeTab} onTabChange={setActiveTab} />
+      <TopBar activeTab={activeTab} onTabChange={setActiveTab} hasPendingWork={hasPendingWork} />
 
       <main className="flex-1 overflow-y-auto p-4 sm:p-6">
         {activeTab === 'download' && (
