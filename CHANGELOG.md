@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.12 - 2026-12-03
+
+- Versioned the production MP3 repair. The downloader uses a Webshare session with a consistent exit IP to retrieve source audio that returned HTTP 403 through the rotating proxy.
+
 ## 1.2.11
 
 - Added one-click toolbar shortcuts for YouTube, Facebook, LinkedIn, and X. The downloader menu includes all four apps.

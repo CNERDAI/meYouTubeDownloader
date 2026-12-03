@@ -64,3 +64,8 @@
 ## Downloader shortcuts
 
 - [x] Add direct toolbar shortcuts for all four downloaders.
+
+## MP3 delivery reliability
+
+- [x] Reproduce the reported 403 and verify a complete MP3 on the staged VPS worker with a consistent proxy session.
+- [x] Apply the downloader-specific setting and verify both MP3 files through the public site.
