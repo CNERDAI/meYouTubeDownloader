@@ -1,3 +1,4 @@
+import { tunnelFailure, withSessionRecovery } from './lib/webshare.js';
 import { youtubeGate, createMetadataCache, upstreamError, downloadWithCertificateFallback } from './lib/youtube-reliability.js';
 import { enrich, metadata, whisperHealth, transcriptionQueue } from './lib/details.js';
 import express from 'express';
@@ -187,8 +188,11 @@ function ytdlpOptionalForceIpv4Args() {
   return [];
 }
 
-function spawnEnvForYtDlp() {
+function spawnEnvForYtDlp(proxy) {
   const env = { ...process.env };
+  if (proxy) {
+    for (const key of ['YTDLP_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy']) env[key] = proxy;
+  }
   if (!env.HOME && process.platform !== 'win32') {
     try {
       env.HOME = homedir();
@@ -207,9 +211,9 @@ function spawnEnvForYtDlp() {
  * @param {string} url
  * @param {{ value: string }} stderrAcc
  */
-const cachedYoutubeInfo = createMetadataCache(url => youtubeGate(() => extractYoutubeDumpJson(url)));
+const cachedYoutubeInfo = createMetadataCache(url => youtubeGate(() => withSessionRecovery(proxy => extractYoutubeDumpJson(url, proxy))));
 async function fetchYoutubeDumpJson(url) { return cachedYoutubeInfo(url); }
-async function extractYoutubeDumpJson(url) {
+async function extractYoutubeDumpJson(url, proxy) {
   const stderrAcc = { value: '' };
   const bin = resolveYtdlpBinaryPath();
   if (!bin) {
@@ -241,7 +245,7 @@ async function extractYoutubeDumpJson(url) {
   args.push(url);
 
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { env: spawnEnvForYtDlp() });
+    const child = spawn(bin, args, { env: spawnEnvForYtDlp(proxy) });
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(upstreamError('timeout')); }, 90000);
     let stdout = '';
     let stdoutTail = '';
@@ -271,7 +275,9 @@ async function extractYoutubeDumpJson(url) {
           (stdoutHint.length > 0 ? appendCap(stdoutHint, 900) : '') ||
           stripAnsi(stderrAcc.value).replace(/\s+/gu, ' ').trim().slice(-900) ||
           '(no stderr captured; try YTDLP_BINARY or run: yt-dlp -J --no-playlist "YOUR_URL")';
-        reject(upstreamError(hint));
+        const error = upstreamError(hint);
+        error.tunnelFailure = error.status !== 429 && tunnelFailure(hint);
+        reject(error);
         return;
       }
       const out = stdout.trim();
@@ -974,30 +980,56 @@ async function runDownloadJob(jobId) {
 
     // Metadata diagnostics should not trigger a retry of the media request.
     stderrAcc.value = '';
-    const prefix = await downloadWithCertificateFallback({
-      format,
-      mergeQuality,
-      effectiveMerge,
-      lastErrorLine: () => extractLastYtDlpErrorLine(stderrAcc.value),
-      attempt: async (alternateFormat) => {
-        // A separate basename prevents resuming a partial file from the original stream.
-        const attemptPrefix = alternateFormat ? `${jobPrefix}-h264` : jobPrefix;
-        const opts = buildDownloadOpts(format, audioQuality, effectiveMerge, join(tmpdir(), attemptPrefix));
-        if (alternateFormat) {
-          console.info('[yt-proxy] Retrying 1080p MP4 after certificate verification failure using HTTPS H.264');
-          opts.format = alternateFormat;
-          job.pct = 0;
-          job.progressIndeterminate = true;
-          stderrAcc.value = '';
-          lineCarry = '';
-        }
-        const dl = ytdlp.download(url, opts);
-        dl.on('progress', (p) => applyParsedProgress(jobId, p));
-        dl.on('stderr', (data) => feedProgressLines(data, true));
-        dl.on('stdout', (data) => feedProgressLines(data, false));
-        await dl.run();
-        return attemptPrefix;
-      },
+    const prefix = await withSessionRecovery(async proxy => {
+      const base = proxy ? jobPrefix + '-fresh' : jobPrefix;
+      if (proxy) {
+        job.pct = 0;
+        job.progressIndeterminate = true;
+        stderrAcc.value = '';
+        lineCarry = '';
+      }
+      return downloadWithCertificateFallback({
+        format,
+        mergeQuality,
+        effectiveMerge,
+        lastErrorLine: () => extractLastYtDlpErrorLine(stderrAcc.value),
+        attempt: async (alternateFormat) => {
+          // A separate basename prevents resuming a partial file from the original stream.
+          const attemptPrefix = alternateFormat ? `${base}-h264` : base;
+          const opts = buildDownloadOpts(format, audioQuality, effectiveMerge, join(tmpdir(), attemptPrefix));
+          if (alternateFormat) {
+            console.info('[yt-proxy] Retrying 1080p MP4 after certificate verification failure using HTTPS H.264');
+            opts.format = alternateFormat;
+            job.pct = 0;
+            job.progressIndeterminate = true;
+            stderrAcc.value = '';
+            lineCarry = '';
+          }
+          const dl = ytdlp.download(url, opts);
+          dl.on('progress', (p) => applyParsedProgress(jobId, p));
+          dl.on('stderr', (data) => feedProgressLines(data, true));
+          dl.on('stdout', (data) => feedProgressLines(data, false));
+          if (proxy) {
+            // The builder inherits process.env. Spawn its exact arguments with job-local credentials.
+            await new Promise((resolve, reject) => {
+              const child = spawn(ytdlp.binaryPath, dl.getArguments(), { env: spawnEnvForYtDlp(proxy) });
+              child.stdout.on('data', data => feedProgressLines(data.toString(), false));
+              child.stderr.on('data', data => feedProgressLines(data.toString(), true));
+              child.on('error', reject);
+              child.on('close', code => code === 0 ? resolve() : reject(new Error(
+                extractLastYtDlpErrorLine(stderrAcc.value) || 'Webshare retry failed',
+              )));
+            });
+          } else {
+            try { await dl.run(); }
+            catch (error) {
+              error.tunnelFailure = tunnelFailure(extractLastYtDlpErrorLine(stderrAcc.value));
+              throw error;
+            }
+          }
+          return attemptPrefix;
+        },
+      });
     });
     const wantExt = expectedExtForJobFormat(format);
     const picked = await pickNewestJobOutput(prefix, wantExt);

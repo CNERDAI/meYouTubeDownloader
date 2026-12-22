@@ -1,5 +1,7 @@
 # Roadmap
 
+- [x] Recover Webshare tunnel failures during lookup and media download without changing concurrent jobs.
+
 ## Phase 1
 - [x] Review current project structure and stack.
 - [x] Confirm build/run commands.

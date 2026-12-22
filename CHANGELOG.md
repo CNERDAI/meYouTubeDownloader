@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.13 - 2026-12-22
+
+- Retry failed Webshare tunnels once with a fresh session for video lookup and media downloads. Keep retry files separate from partial downloads.
+
 ## 1.2.12 - 2026-12-03
 
 - Versioned the production MP3 repair. The downloader uses a Webshare session with a consistent exit IP to retrieve source audio that returned HTTP 403 through the rotating proxy.
